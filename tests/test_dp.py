@@ -244,6 +244,14 @@ class DPSolverTests(unittest.TestCase):
         controls = solver.optimal_controls(3, problem.initial_state)
         self.assertEqual(controls, ((0, 0, 0),))
 
+    def test_last_stage_value_is_cached_without_caching_controls(self):
+        problem = load_problem(Path(__file__).parents[1] / "data" / "variant.json")
+        solver = DPSolver(problem)
+        state = problem.initial_state
+        value = solver.value(3, state)
+        self.assertEqual(solver._values[(3, state)], value)
+        self.assertNotIn((3, state), solver._controls)
+
     def test_last_stage_buys_only_minimum_required_packages(self):
         problem = load_problem(Path(__file__).parents[1] / "data" / "variant.json")
         state = (D("24"), D("684"), D("400"), D("648"))
@@ -298,6 +306,86 @@ class DPSolverTests(unittest.TestCase):
                     continue
                 self.assertEqual(solver.value(stage, state), reference_value)
                 self.assertEqual(set(solver.optimal_controls(stage, state)), set(reference_controls))
+
+    def test_lazy_last_stage_controls_match_full_generator_on_multiple_states(self):
+        problem = load_problem(Path(__file__).parents[1] / "data" / "variant.json")
+        states = (
+            problem.initial_state,
+            (D("24"), D("684"), D("400"), D("648")),
+            (D("24"), D("350"), D("200"), D("0")),
+        )
+        for state in states:
+            with self.subTest(state=state):
+                expected_value, expected_controls = reference_last_stage(problem, state)
+                solver = DPSolver(problem)
+                self.assertEqual(solver.value(3, state), expected_value)
+                self.assertNotIn((3, state), solver._controls)
+                self.assertEqual(
+                    set(solver.optimal_controls(3, state)), set(expected_controls)
+                )
+                self.assertNotIn((3, state), solver._controls)
+
+    def test_repeated_lazy_control_recovery_does_not_recompute_bellman_value(self):
+        problem = load_problem(Path(__file__).parents[1] / "data" / "variant.json")
+        state = problem.initial_state
+        solver = DPSolver(problem)
+        value = solver.value(3, state)
+        before = solver.stats
+
+        first = solver.optimal_controls(3, state)
+        middle = solver.stats
+        second = solver.optimal_controls(3, state)
+        after = solver.stats
+
+        self.assertEqual(first, second)
+        self.assertEqual(solver._values[(3, state)], value)
+        self.assertEqual(before.computed_states, middle.computed_states)
+        self.assertEqual(middle.computed_states, after.computed_states)
+        self.assertEqual(before.controls_examined, middle.controls_examined)
+        self.assertEqual(middle.controls_examined, after.controls_examined)
+        self.assertEqual(before.scenario_transitions, after.scenario_transitions)
+        self.assertEqual(before.cache_entries, after.cache_entries)
+        self.assertNotIn((3, state), solver._controls)
+
+    def test_lazy_last_stage_recovery_preserves_all_equal_optima(self):
+        assets = tuple(Asset(name, D("1"), D("0"), D("1")) for name in ("A", "B", "C"))
+        fixed = (Scenario("fixed", D("1"), (D("1"), D("1"), D("1"))),)
+        problem = Problem((D("1"), D("1"), D("1"), D("2")), assets,
+                          (fixed, fixed, fixed))
+        solver = DPSolver(problem)
+        state = problem.initial_state
+        value = solver.value(3, state)
+        controls = solver.optimal_controls(3, state)
+        self.assertEqual(value, D("5"))
+        self.assertEqual(len(controls), 10)
+        _, reference_controls = reference_last_stage(problem, state)
+        self.assertEqual(set(controls), set(reference_controls))
+        self.assertNotIn((3, state), solver._controls)
+
+    def test_strategy_reconstructs_third_stage_controls_lazily(self):
+        two_stage = small_problem()
+        problem = Problem(
+            two_stage.initial_state,
+            two_stage.assets,
+            (*two_stage.stages, two_stage.stages[-1]),
+        )
+        solver = DPSolver(problem)
+        strategy = solver.strategy()
+
+        pending = [strategy]
+        final_nodes = []
+        while pending:
+            node = pending.pop()
+            if node["stage"] == 3:
+                final_nodes.append(node)
+            for choice in node.get("choices", []):
+                pending.extend(branch["continuation"] for branch in choice["branches"])
+        self.assertTrue(final_nodes)
+        self.assertTrue(all(node["optimal_controls"] for node in final_nodes))
+        self.assertTrue(all(
+            (3, tuple(D(value) for value in node["state"])) not in solver._controls
+            for node in final_nodes
+        ))
 
 
 if __name__ == "__main__":

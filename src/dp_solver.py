@@ -62,8 +62,10 @@ def terminal_value(state: State, *, precision: int = 50) -> Decimal:
 class DPSolver:
     """Solve the finite-horizon problem with exact-state memoization.
 
-    All controls attaining the maximum are retained. The control generator's
-    deterministic order is also used to choose the first control for display.
+    All controls attaining the maximum are retained for non-final stages. At
+    the final decision stage, controls are reconstructed on demand to keep the
+    value cache compact. The control generator's deterministic order is also
+    used to choose the first control for display.
     `max_states` is an optional diagnostic stop, never a pruning rule.
     """
 
@@ -145,7 +147,7 @@ class DPSolver:
         if stage == len(self.problem.stages) + 1:
             raise ValueError("terminal stage has no controls")
         self.value(stage, state)
-        return self._controls[(stage, state)]
+        return self._controls_for(stage, state)
 
     def strategy(self, initial_state: State | None = None) -> dict[str, Any]:
         """Build the complete conditional scenario tree for optimal controls."""
@@ -187,9 +189,8 @@ class DPSolver:
             return result
 
         if stage == len(self.problem.stages):
-            result, controls = self._last_stage_value(state)
+            result, _ = self._last_stage_value(state)
             self._values[key] = result
-            self._controls[key] = controls
             self._computed_states += 1
             return result
 
@@ -222,13 +223,19 @@ class DPSolver:
         self._computed_states += 1
         return best_value
 
-    def _last_stage_value(self, state: State) -> tuple[Decimal | None, tuple[Control, ...]]:
+    def _last_stage_value(
+        self, state: State, *, target_value: Decimal | None = None,
+        record_stats: bool = True,
+    ) -> tuple[Decimal | None, tuple[Control, ...]]:
         """Optimize the final stage from expected package effects.
 
         When every optional package trade has nonpositive expected effect,
         negative-effect purchases can be omitted except for the minimum buys
         required to restore post-trade asset minima. Sales are then considered
-        only as needed for cash, with exact bounded enumeration.
+        only as needed for cash, with exact bounded enumeration. When
+        `target_value` is supplied, use the cached Bellman value to collect
+        every control attaining it without recomputing the maximum; set
+        `record_stats=False` for this inspection-only path.
         """
         scenarios = self.problem.stages[-1]
         probability_sum = sum((item.probability for item in scenarios), Decimal("0"))
@@ -267,15 +274,17 @@ class DPSolver:
         has_deficit = any(required_buys)
 
         if not has_deficit and all(effect < 0 for effect in (*buy_effects, *sell_effects)):
-            self._controls_examined += 1
-            return no_trade_value, ((0, 0, 0),)
+            if record_stats:
+                self._controls_examined += 1
+            return (no_trade_value if target_value is None else target_value), ((0, 0, 0),)
 
         if (has_deficit and state[3] >= required_cash and
                 all(effect < 0 for effect in (*buy_effects, *sell_effects))):
             control = tuple(required_buys)
             if is_admissible(state, control, self.problem):
-                self._controls_examined += 1
-                value = no_trade_value + sum(
+                if record_stats:
+                    self._controls_examined += 1
+                value = target_value if target_value is not None else no_trade_value + sum(
                     buy_effects[index] * required_buys[index] for index in range(3)
                 )
                 return value, (control,)
@@ -287,7 +296,7 @@ class DPSolver:
         )
         sale_ranges = tuple(range(limit + 1) for limit in sale_limits)
 
-        best_value: Decimal | None = None
+        best_value: Decimal | None = target_value
         best_controls: list[Control] = []
         for sales in product(*sale_ranges):
             cash_for_required = state[3] + sum(
@@ -312,18 +321,43 @@ class DPSolver:
                 if not is_admissible(state, control, self.problem):
                     continue
 
-                self._controls_examined += 1
+                if record_stats:
+                    self._controls_examined += 1
                 candidate_value = no_trade_value + sum(
                     buy_effects[index] * buys[index] + sell_effects[index] * sales[index]
                     for index in range(3)
                 )
-                if best_value is None or candidate_value > best_value:
+                if target_value is not None:
+                    if candidate_value == target_value:
+                        best_controls.append(control)
+                elif best_value is None or candidate_value > best_value:
                     best_value = candidate_value
                     best_controls = [control]
-                elif candidate_value == best_value:
+                elif target_value is None and candidate_value == best_value:
                     best_controls.append(control)
 
         return best_value, tuple(best_controls)
+
+    def _controls_for(self, stage: int, state: State) -> tuple[Control, ...]:
+        """Return stored controls or reconstruct final-stage controls on demand.
+
+        The final-stage value is read from `_values`; recomputation is used only
+        to recover its maximizing controls. That recovery is excluded from the
+        DP work counters so repeated strategy inspection does not inflate them.
+        """
+        key = (stage, state)
+        controls = self._controls.get(key)
+        if controls is not None:
+            return controls
+        if stage != len(self.problem.stages):
+            raise NoFeasiblePolicyError(f"no stored controls at stage {stage}, state {state}")
+        cached_value = self._values.get(key)
+        if cached_value is None:
+            raise NoFeasiblePolicyError(f"no feasible policy at stage {stage}, state {state}")
+        _, controls = self._last_stage_value(
+            state, target_value=cached_value, record_stats=False,
+        )
+        return controls
 
     def _strategy_node(self, stage: int, state: State) -> dict[str, Any]:
         if stage == len(self.problem.stages) + 1:
@@ -334,7 +368,7 @@ class DPSolver:
             }
         key = (stage, state)
         value = self._values.get(key)
-        controls = self._controls.get(key, ())
+        controls = self._controls_for(stage, state) if value is not None else ()
         if value is None or not controls:
             raise NoFeasiblePolicyError(f"no feasible policy at stage {stage}, state {state}")
 
