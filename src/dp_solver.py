@@ -354,9 +354,11 @@ class DPSolver:
         cached_value = self._values.get(key)
         if cached_value is None:
             raise NoFeasiblePolicyError(f"no feasible policy at stage {stage}, state {state}")
-        _, controls = self._last_stage_value(
-            state, target_value=cached_value, record_stats=False,
-        )
+        with localcontext() as context:
+            context.prec = self.precision
+            _, controls = self._last_stage_value(
+                state, target_value=cached_value, record_stats=False,
+            )
         return controls
 
     def _strategy_node(self, stage: int, state: State) -> dict[str, Any]:

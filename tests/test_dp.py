@@ -1,6 +1,6 @@
 """Independent checks of the portfolio dynamic-programming solver."""
 
-from decimal import Decimal as D
+from decimal import Decimal as D, localcontext
 from itertools import product
 import json
 from pathlib import Path
@@ -360,6 +360,32 @@ class DPSolverTests(unittest.TestCase):
         self.assertEqual(len(controls), 10)
         _, reference_controls = reference_last_stage(problem, state)
         self.assertEqual(set(controls), set(reference_controls))
+        self.assertNotIn((3, state), solver._controls)
+
+    def test_lazy_recovery_uses_solver_decimal_precision_for_all_ties(self):
+        assets = tuple(Asset(name, D("1"), D("0"), D("0")) for name in ("A", "B", "C"))
+        fixed = (Scenario("fixed", D("1"), (D("1"), D("1"), D("1"))),)
+        state = (
+            D("0.1234567890123456789012345678901234567890123456"),
+            D("0.2345678901234567890123456789012345678901234567"),
+            D("0.3456789012345678901234567890123456789012345678"),
+            D("2"),
+        )
+        problem = Problem(state, assets, (fixed, fixed, fixed))
+        solver = DPSolver(problem, precision=50)
+
+        with localcontext() as global_context:
+            global_context.prec = 7
+            value = solver.value(3, state)
+            self.assertEqual(solver._values[(3, state)], value)
+            with localcontext() as reference_context:
+                reference_context.prec = 50
+                _, reference_controls = reference_last_stage(problem, state)
+            controls = solver.optimal_controls(3, state)
+
+        self.assertEqual(len(reference_controls), 10)
+        self.assertEqual(set(controls), set(reference_controls))
+        self.assertEqual(len(controls), 10)
         self.assertNotIn((3, state), solver._controls)
 
     def test_strategy_reconstructs_third_stage_controls_lazily(self):
