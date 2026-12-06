@@ -1,0 +1,215 @@
+"""Independent checks of the portfolio dynamic-programming solver."""
+
+from decimal import Decimal as D
+from itertools import product
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from src.dp_solver import (
+    ComputationLimitExceeded,
+    DPSolver,
+    NoFeasiblePolicyError,
+    terminal_value,
+)
+from src.model import Asset, Problem, Scenario, State
+
+
+def small_problem() -> Problem:
+    assets = (
+        Asset("A", D("1"), D("0.1"), D("1")),
+        Asset("B", D("1"), D("0.1"), D("1")),
+        Asset("C", D("1"), D("0.1"), D("1")),
+    )
+    stage_one = (
+        Scenario("high", D("0.5"), (D("2"), D("1"), D("1"))),
+        Scenario("middle", D("0.3"), (D("1.5"), D("1"), D("1"))),
+        Scenario("low", D("0.2"), (D("0.5"), D("1"), D("1"))),
+    )
+    stage_two = (
+        Scenario("up", D("0.2"), (D("1.2"), D("1"), D("1"))),
+        Scenario("flat", D("0.5"), (D("1"), D("1"), D("1"))),
+        Scenario("down", D("0.3"), (D("0.8"), D("1"), D("1"))),
+    )
+    return Problem((D("1"), D("1"), D("1"), D("2")), assets, (stage_one, stage_two))
+
+
+def independent_controls(state: State, problem: Problem):
+    """Enumerate controls from direct per-asset bounds and the cash equation."""
+    sell_maxima = [
+        max(0, int((state[index] - asset.minimum) // asset.package_size))
+        for index, asset in enumerate(problem.assets)
+    ]
+    upper_cash_bound = state[3] + sum(
+        max(D("0"), asset.package_size - asset.fee) * sell_maxima[index]
+        for index, asset in enumerate(problem.assets)
+    )
+    choices = []
+    for index, asset in enumerate(problem.assets):
+        sell_max = sell_maxima[index]
+        buy_max = max(0, int(upper_cash_bound // (asset.package_size + asset.fee)))
+        choices.append(range(-sell_max, buy_max + 1))
+    for control in product(*choices):
+        post_assets = tuple(
+            state[index] + problem.assets[index].package_size * control[index]
+            for index in range(3)
+        )
+        cash = state[3] + sum(
+            (asset.package_size - asset.fee) * (-control[index])
+            if control[index] < 0 else
+            -(asset.package_size + asset.fee) * control[index]
+            for index, asset in enumerate(problem.assets)
+        )
+        if cash >= 0 and all(
+            post_assets[index] >= problem.assets[index].minimum for index in range(3)
+        ):
+            yield control, (*post_assets, cash)
+
+
+def independent_full_search(problem: Problem, stage: int, state: State) -> D | None:
+    """Unmemoized exhaustive Bellman recursion independent of model helpers."""
+    if stage == len(problem.stages):
+        best = None
+        for _, after_trade in independent_controls(state, problem):
+            expected = D("0")
+            for scenario in problem.stages[stage - 1]:
+                next_state = tuple(
+                    after_trade[index] * scenario.multipliers[index] for index in range(3)
+                ) + (after_trade[3],)
+                expected += scenario.probability * sum(next_state, D("0"))
+            if best is None or expected > best:
+                best = expected
+        return best
+
+    best = None
+    for _, after_trade in independent_controls(state, problem):
+        expected = D("0")
+        feasible = True
+        for scenario in problem.stages[stage - 1]:
+            next_state = tuple(
+                after_trade[index] * scenario.multipliers[index] for index in range(3)
+            ) + (after_trade[3],)
+            continuation = independent_full_search(problem, stage + 1, next_state)
+            if continuation is None:
+                feasible = False
+                break
+            expected += scenario.probability * continuation
+        if feasible and (best is None or expected > best):
+            best = expected
+    return best
+
+
+class DPSolverTests(unittest.TestCase):
+    def test_terminal_function_sums_assets_and_cash(self):
+        self.assertEqual(terminal_value((D("1.1"), D("2.2"), D("3.3"), D("4.4"))), D("11.0"))
+
+    def test_bellman_matches_independent_full_enumeration(self):
+        problem = small_problem()
+        expected = independent_full_search(problem, 1, problem.initial_state)
+        actual = DPSolver(problem).solve()
+        self.assertIsNotNone(expected)
+        self.assertEqual(actual, expected)
+
+    def test_maximum_control_and_scenario_probabilities(self):
+        problem = small_problem()
+        solver = DPSolver(problem)
+        self.assertEqual(solver.solve(), D("5.9380"))
+        self.assertEqual(solver.optimal_controls(1, problem.initial_state), ((1, 0, 0),))
+
+    def test_memoization_returns_cached_value(self):
+        problem = small_problem()
+        solver = DPSolver(problem)
+        first = solver.solve()
+        states_before = solver.stats.computed_states
+        hits_before = solver.stats.cache_hits
+        self.assertEqual(solver.value(1, problem.initial_state), first)
+        self.assertEqual(solver.stats.computed_states, states_before)
+        self.assertGreater(solver.stats.cache_hits, hits_before)
+
+    def test_terminal_values_are_memoized_by_stage_and_exact_state(self):
+        problem = small_problem()
+        solver = DPSolver(problem)
+        state = (D("1.10"), D("2.20"), D("3.30"), D("4.40"))
+        terminal_stage = len(problem.stages) + 1
+        self.assertEqual(solver.value(terminal_stage, state), D("11.00"))
+        entries = solver.stats.cache_entries
+        self.assertEqual(solver.value(terminal_stage, state), D("11.00"))
+        self.assertEqual(solver.stats.cache_entries, entries)
+        self.assertEqual(solver.stats.cache_hits, 1)
+
+    def test_cache_does_not_round_distinct_decimal_states(self):
+        solver = DPSolver(small_problem())
+        stage = len(solver.problem.stages) + 1
+        first = (D("1.0000000000000000000000000000000000000001"), D("0"), D("0"), D("0"))
+        second = (D("1.0000000000000000000000000000000000000002"), D("0"), D("0"), D("0"))
+        self.assertNotEqual(solver.value(stage, first), solver.value(stage, second))
+        self.assertEqual(solver.stats.cache_entries, 2)
+
+    def test_diagnostic_limit_interrupts_without_returning_a_value(self):
+        solver = DPSolver(small_problem(), max_states=1)
+        with self.assertRaises(ComputationLimitExceeded):
+            solver.solve()
+        self.assertEqual(solver.stats.states_started, 1)
+        self.assertEqual(solver.stats.computed_states, 0)
+
+    def test_state_without_any_feasible_control_has_no_policy(self):
+        problem = small_problem()
+        blocked_state = (D("0.5"), D("1"), D("1"), D("0"))
+        with self.assertRaises(NoFeasiblePolicyError):
+            DPSolver(problem).value(1, blocked_state)
+
+    def test_strategy_branches_and_decimal_json(self):
+        problem = small_problem()
+        solver = DPSolver(problem)
+        strategy = solver.strategy()
+        self.assertEqual(strategy["stage"], 1)
+        self.assertEqual(strategy["optimal_controls"], [[1, 0, 0]])
+        branches = strategy["choices"][0]["branches"]
+        self.assertEqual([branch["scenario"] for branch in branches], ["high", "middle", "low"])
+        self.assertEqual(sum((D(item["probability"]) for item in branches), D("0")), D("1.0"))
+        self.assertTrue(all(item["continuation"]["stage"] == 2 for item in branches))
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = solver.save_strategy(Path(temp_dir) / "strategy.json")
+            stored = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(stored["bellman_value"], "5.9380")
+        self.assertTrue(all(isinstance(value, str) for value in stored["state"]))
+
+    def test_scenario_weights_change_expected_result(self):
+        problem = small_problem()
+        result = DPSolver(problem).solve()
+        changed_scenarios = (
+            Scenario("high", D("0.2"), (D("2"), D("1"), D("1"))),
+            Scenario("middle", D("0.3"), (D("1.5"), D("1"), D("1"))),
+            Scenario("low", D("0.5"), (D("0.5"), D("1"), D("1"))),
+        )
+        changed = Problem(problem.initial_state, problem.assets, (changed_scenarios, problem.stages[1]))
+        self.assertNotEqual(result, DPSolver(changed).solve())
+
+    def test_decimal_precision_exceeds_default_context(self):
+        precise = D("1.12345678901234567890123456789012345678901234567890")
+        assets = (
+            Asset("A", D("1"), D("1"), precise),
+            Asset("B", D("1"), D("1"), D("0")),
+            Asset("C", D("1"), D("1"), D("0")),
+        )
+        state = (precise, D("0"), D("0"), D("0"))
+        scenario = Scenario("fixed", D("1"), (D("1"), D("1"), D("1")))
+        self.assertEqual(DPSolver(Problem(state, assets, ((scenario,),))).solve(), precise)
+
+    def test_all_equal_maximizers_are_preserved(self):
+        assets = tuple(Asset(name, D("1"), D("0"), D("1")) for name in ("A", "B", "C"))
+        fixed_scenarios = (
+            Scenario("fixed-a", D("0.2"), (D("1"), D("1"), D("1"))),
+            Scenario("fixed-b", D("0.3"), (D("1"), D("1"), D("1"))),
+            Scenario("fixed-c", D("0.5"), (D("1"), D("1"), D("1"))),
+        )
+        problem = Problem((D("1"), D("1"), D("1"), D("2")), assets, (fixed_scenarios,))
+        solver = DPSolver(problem)
+        controls = solver.optimal_controls(1, problem.initial_state)
+        self.assertEqual(len(controls), 10)
+        self.assertTrue(all(solver.value(1, problem.initial_state) == D("5") for _ in controls))
+
+
+if __name__ == "__main__":
+    unittest.main()

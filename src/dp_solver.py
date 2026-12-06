@@ -1,0 +1,255 @@
+"""Memoized dynamic programming solver for the investment portfolio model."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal, localcontext
+import json
+from pathlib import Path
+import sys
+from time import perf_counter
+from typing import Any
+
+from src.model import (
+    Control,
+    Problem,
+    Scenario,
+    State,
+    apply_scenario,
+    apply_trades,
+    generate_admissible_controls,
+    is_valid_state,
+)
+
+
+@dataclass(frozen=True)
+class SolverStats:
+    """Work counters accumulated by a solver instance."""
+
+    computed_states: int
+    states_started: int
+    cache_entries: int
+    calls: int
+    cache_hits: int
+    controls_examined: int
+    scenario_transitions: int
+    elapsed_seconds: float
+    current_stage: int | None
+    states_by_stage: tuple[tuple[int, int], ...]
+
+
+class ComputationLimitExceeded(RuntimeError):
+    """Raised when a configured diagnostic state limit interrupts a solve."""
+
+
+class NoFeasiblePolicyError(RuntimeError):
+    """Raised when no policy can satisfy constraints on every future branch."""
+
+
+def terminal_value(state: State, *, precision: int = 50) -> Decimal:
+    """Return terminal capital, the sum of all assets and available cash."""
+    if not is_valid_state(state):
+        raise ValueError("terminal state must contain four finite nonnegative Decimal values")
+    if precision < 1:
+        raise ValueError("precision must be positive")
+    with localcontext() as context:
+        context.prec = precision
+        return sum(state, Decimal("0"))
+
+
+class DPSolver:
+    """Solve the finite-horizon problem with exact-state memoization.
+
+    All controls attaining the maximum are retained. The control generator's
+    deterministic order is also used to choose the first control for display.
+    `max_states` is an optional diagnostic stop, never a pruning rule.
+    """
+
+    def __init__(self, problem: Problem, *, precision: int = 50,
+                 max_states: int | None = None) -> None:
+        if precision < 1:
+            raise ValueError("precision must be positive")
+        if max_states is not None and max_states < 1:
+            raise ValueError("max_states must be positive or None")
+        self.problem = problem
+        self.precision = precision
+        self.max_states = max_states
+        self._values: dict[tuple[int, State], Decimal | None] = {}
+        self._controls: dict[tuple[int, State], tuple[Control, ...]] = {}
+        self._calls = 0
+        self._cache_hits = 0
+        self._computed_states = 0
+        self._states_started = 0
+        self._controls_examined = 0
+        self._scenario_transitions = 0
+        self._started_at: float | None = None
+        self._current_stage: int | None = None
+
+    @property
+    def stats(self) -> SolverStats:
+        """Return current counters and elapsed wall-clock time."""
+        elapsed = 0.0 if self._started_at is None else perf_counter() - self._started_at
+        stage_counts: dict[int, int] = {}
+        for stage, _ in self._values:
+            stage_counts[stage] = stage_counts.get(stage, 0) + 1
+        return SolverStats(
+            computed_states=self._computed_states,
+            states_started=self._states_started,
+            cache_entries=len(self._values),
+            calls=self._calls,
+            cache_hits=self._cache_hits,
+            controls_examined=self._controls_examined,
+            scenario_transitions=self._scenario_transitions,
+            elapsed_seconds=elapsed,
+            current_stage=self._current_stage,
+            states_by_stage=tuple(sorted(stage_counts.items())),
+        )
+
+    def estimated_cache_bytes(self) -> int:
+        """Estimate shallow Python memory held by memo dictionaries.
+
+        This intentionally excludes allocator overhead and objects shared with
+        the input problem; use tracemalloc for a process-level measurement.
+        """
+        total = sys.getsizeof(self._values) + sys.getsizeof(self._controls)
+        for key, value in self._values.items():
+            total += sys.getsizeof(key) + sys.getsizeof(key[1]) + sys.getsizeof(value)
+        for key, controls in self._controls.items():
+            total += sys.getsizeof(key) + sys.getsizeof(key[1]) + sys.getsizeof(controls)
+            total += sum(sys.getsizeof(control) for control in controls)
+        return total
+
+    def value(self, stage: int, state: State) -> Decimal:
+        """Compute the Bellman value at a 1-based stage and exact state."""
+        self._validate_request(stage, state)
+        if self._started_at is None:
+            self._started_at = perf_counter()
+        with localcontext() as context:
+            context.prec = self.precision
+            result = self._value(stage, state)
+        if result is None:
+            raise NoFeasiblePolicyError(
+                f"no feasible continuation policy from stage {stage}, state {state}"
+            )
+        return result
+
+    def solve(self, initial_state: State | None = None) -> Decimal:
+        """Compute the expected terminal capital from stage 1."""
+        state = self.problem.initial_state if initial_state is None else initial_state
+        return self.value(1, state)
+
+    def optimal_controls(self, stage: int, state: State) -> tuple[Control, ...]:
+        """Return every maximizing control for the given stage and state."""
+        if stage == len(self.problem.stages) + 1:
+            raise ValueError("terminal stage has no controls")
+        self.value(stage, state)
+        return self._controls[(stage, state)]
+
+    def strategy(self, initial_state: State | None = None) -> dict[str, Any]:
+        """Build the complete conditional scenario tree for optimal controls."""
+        state = self.problem.initial_state if initial_state is None else initial_state
+        self.solve(state)
+        with localcontext() as context:
+            context.prec = self.precision
+            return self._strategy_node(1, state)
+
+    def save_strategy(self, path: str | Path,
+                      initial_state: State | None = None) -> Path:
+        """Write a full strategy tree to JSON, encoding decimal values as strings."""
+        output = Path(path)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(
+            json.dumps(self.strategy(initial_state), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return output
+
+    def _value(self, stage: int, state: State) -> Decimal | None:
+        self._calls += 1
+        self._current_stage = stage
+        key = (stage, state)
+        if key in self._values:
+            self._cache_hits += 1
+            return self._values[key]
+
+        if self.max_states is not None and self._states_started >= self.max_states:
+            raise ComputationLimitExceeded(
+                f"diagnostic limit of {self.max_states} states reached at stage {stage}"
+            )
+        self._states_started += 1
+
+        if stage == len(self.problem.stages) + 1:
+            result = terminal_value(state, precision=self.precision)
+            self._values[key] = result
+            self._computed_states += 1
+            return result
+
+        best_value: Decimal | None = None
+        best_controls: list[Control] = []
+        scenarios = self.problem.stages[stage - 1]
+        for control in generate_admissible_controls(state, self.problem):
+            self._controls_examined += 1
+            post_trade = apply_trades(state, control, self.problem)
+            expected_value = Decimal("0")
+            feasible = True
+            for scenario in scenarios:
+                next_state = apply_scenario(post_trade, scenario)
+                self._scenario_transitions += 1
+                continuation = self._value(stage + 1, next_state)
+                if continuation is None:
+                    feasible = False
+                    break
+                expected_value += scenario.probability * continuation
+            if not feasible:
+                continue
+            if best_value is None or expected_value > best_value:
+                best_value = expected_value
+                best_controls = [control]
+            elif expected_value == best_value:
+                best_controls.append(control)
+
+        self._values[key] = best_value
+        self._controls[key] = tuple(best_controls)
+        self._computed_states += 1
+        return best_value
+
+    def _strategy_node(self, stage: int, state: State) -> dict[str, Any]:
+        if stage == len(self.problem.stages) + 1:
+            return {
+                "stage": stage,
+                "state": [str(value) for value in state],
+                "terminal_capital": str(terminal_value(state, precision=self.precision)),
+            }
+        key = (stage, state)
+        value = self._values.get(key)
+        controls = self._controls.get(key, ())
+        if value is None or not controls:
+            raise NoFeasiblePolicyError(f"no feasible policy at stage {stage}, state {state}")
+
+        choices = []
+        for control in controls:
+            post_trade = apply_trades(state, control, self.problem)
+            branches = []
+            for scenario in self.problem.stages[stage - 1]:
+                next_state = apply_scenario(post_trade, scenario)
+                branches.append({
+                    "scenario": scenario.name,
+                    "probability": str(scenario.probability),
+                    "next_state": [str(item) for item in next_state],
+                    "continuation": self._strategy_node(stage + 1, next_state),
+                })
+            choices.append({"control": list(control), "branches": branches})
+
+        return {
+            "stage": stage,
+            "state": [str(value) for value in state],
+            "bellman_value": str(value),
+            "optimal_controls": [list(control) for control in controls],
+            "choices": choices,
+        }
+
+    def _validate_request(self, stage: int, state: State) -> None:
+        if type(stage) is not int or not 1 <= stage <= len(self.problem.stages) + 1:
+            raise ValueError("stage must be a valid 1-based stage or terminal stage")
+        if not is_valid_state(state):
+            raise ValueError("state must contain four finite nonnegative Decimal values")
