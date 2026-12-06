@@ -13,7 +13,16 @@ from src.dp_solver import (
     NoFeasiblePolicyError,
     terminal_value,
 )
-from src.model import Asset, Problem, Scenario, State
+from src.model import (
+    Asset,
+    Problem,
+    Scenario,
+    State,
+    apply_scenario,
+    apply_trades,
+    generate_admissible_controls,
+    load_problem,
+)
 
 
 def small_problem() -> Problem:
@@ -98,6 +107,25 @@ def independent_full_search(problem: Problem, stage: int, state: State) -> D | N
         if feasible and (best is None or expected > best):
             best = expected
     return best
+
+
+def reference_last_stage(problem: Problem, state: State) -> tuple[D | None, tuple[tuple[int, int, int], ...]]:
+    """Use the production full-control generator as a test-only last-stage oracle."""
+    best = None
+    best_controls = []
+    for control in generate_admissible_controls(state, problem):
+        after_trade = apply_trades(state, control, problem)
+        expected = sum(
+            (scenario.probability * terminal_value(apply_scenario(after_trade, scenario))
+             for scenario in problem.stages[-1]),
+            D("0"),
+        )
+        if best is None or expected > best:
+            best = expected
+            best_controls = [control]
+        elif expected == best:
+            best_controls.append(control)
+    return best, tuple(best_controls)
 
 
 class DPSolverTests(unittest.TestCase):
@@ -209,6 +237,67 @@ class DPSolverTests(unittest.TestCase):
         controls = solver.optimal_controls(1, problem.initial_state)
         self.assertEqual(len(controls), 10)
         self.assertTrue(all(solver.value(1, problem.initial_state) == D("5") for _ in controls))
+
+    def test_last_stage_no_trade_is_optimal_when_minima_are_met(self):
+        problem = load_problem(Path(__file__).parents[1] / "data" / "variant.json")
+        solver = DPSolver(problem)
+        controls = solver.optimal_controls(3, problem.initial_state)
+        self.assertEqual(controls, ((0, 0, 0),))
+
+    def test_last_stage_buys_only_minimum_required_packages(self):
+        problem = load_problem(Path(__file__).parents[1] / "data" / "variant.json")
+        state = (D("24"), D("684"), D("400"), D("648"))
+        solver = DPSolver(problem)
+        self.assertEqual(solver.optimal_controls(3, state), ((1, 0, 0),))
+
+    def test_last_stage_selects_least_costly_funding_sale_and_respects_fees(self):
+        problem = load_problem(Path(__file__).parents[1] / "data" / "variant.json")
+        state = (D("24"), D("350"), D("200"), D("0"))
+        solver = DPSolver(problem)
+        controls = solver.optimal_controls(3, state)
+        self.assertEqual(controls, ((1, 0, -1),))
+        self.assertGreaterEqual(apply_trades(state, controls[0], problem)[3], D("0"))
+        self.assertEqual(apply_trades(state, controls[0], problem),
+                         (D("49"), D("350"), D("100"), D("69")))
+
+    def test_last_stage_never_sells_an_asset_below_minimum(self):
+        problem = load_problem(Path(__file__).parents[1] / "data" / "variant.json")
+        state = (D("24"), D("350"), D("200"), D("0"))
+        controls = DPSolver(problem).optimal_controls(3, state)
+        self.assertTrue(all(control[0] >= 0 for control in controls))
+
+    def test_last_stage_reports_impossible_recovery(self):
+        problem = load_problem(Path(__file__).parents[1] / "data" / "variant.json")
+        state = (D("24"), D("149"), D("100"), D("0"))
+        with self.assertRaises(NoFeasiblePolicyError):
+            DPSolver(problem).value(3, state)
+
+    def test_last_stage_specialization_matches_full_generator_on_multiple_states(self):
+        source_problem = load_problem(Path(__file__).parents[1] / "data" / "variant.json")
+        source_states = (
+            source_problem.initial_state,
+            (D("24"), D("684"), D("400"), D("648")),
+            (D("24"), D("350"), D("200"), D("0")),
+            (D("24"), D("149"), D("100"), D("0")),
+        )
+        cases = [(source_problem, 3, state) for state in source_states]
+        mini = small_problem()
+        cases.extend((mini, 2, state) for state in (
+            mini.initial_state,
+            (D("0.5"), D("3"), D("1"), D("0")),
+            (D("1"), D("2"), D("1"), D("0.5")),
+        ))
+
+        for problem, stage, state in cases:
+            with self.subTest(stage=stage, state=state):
+                reference_value, reference_controls = reference_last_stage(problem, state)
+                solver = DPSolver(problem)
+                if reference_value is None:
+                    with self.assertRaises(NoFeasiblePolicyError):
+                        solver.value(stage, state)
+                    continue
+                self.assertEqual(solver.value(stage, state), reference_value)
+                self.assertEqual(set(solver.optimal_controls(stage, state)), set(reference_controls))
 
 
 if __name__ == "__main__":

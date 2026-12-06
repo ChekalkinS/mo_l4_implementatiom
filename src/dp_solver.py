@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
+from itertools import product
 import json
 from pathlib import Path
 import sys
@@ -18,6 +19,7 @@ from src.model import (
     apply_scenario,
     apply_trades,
     generate_admissible_controls,
+    is_admissible,
     is_valid_state,
 )
 
@@ -184,6 +186,13 @@ class DPSolver:
             self._computed_states += 1
             return result
 
+        if stage == len(self.problem.stages):
+            result, controls = self._last_stage_value(state)
+            self._values[key] = result
+            self._controls[key] = controls
+            self._computed_states += 1
+            return result
+
         best_value: Decimal | None = None
         best_controls: list[Control] = []
         scenarios = self.problem.stages[stage - 1]
@@ -212,6 +221,109 @@ class DPSolver:
         self._controls[key] = tuple(best_controls)
         self._computed_states += 1
         return best_value
+
+    def _last_stage_value(self, state: State) -> tuple[Decimal | None, tuple[Control, ...]]:
+        """Optimize the final stage from expected package effects.
+
+        When every optional package trade has nonpositive expected effect,
+        negative-effect purchases can be omitted except for the minimum buys
+        required to restore post-trade asset minima. Sales are then considered
+        only as needed for cash, with exact bounded enumeration.
+        """
+        scenarios = self.problem.stages[-1]
+        probability_sum = sum((item.probability for item in scenarios), Decimal("0"))
+        if probability_sum != Decimal("1"):
+            raise ValueError("last-stage scenario probabilities must sum exactly to 1")
+
+        expected_multipliers = tuple(
+            sum((item.probability * item.multipliers[index] for item in scenarios), Decimal("0"))
+            for index in range(3)
+        )
+        buy_effects = tuple(
+            asset.package_size * (expected_multipliers[index] - Decimal("1")) - asset.fee
+            for index, asset in enumerate(self.problem.assets)
+        )
+        sell_effects = tuple(
+            asset.package_size * (Decimal("1") - expected_multipliers[index]) - asset.fee
+            for index, asset in enumerate(self.problem.assets)
+        )
+        if any(effect > 0 for effect in (*buy_effects, *sell_effects)):
+            raise ValueError(
+                "last-stage specialization requires nonpositive optional package effects"
+            )
+
+        required_buys = tuple(
+            _ceil_decimal_ratio(asset.minimum - state[index], asset.package_size)
+            if state[index] < asset.minimum else 0
+            for index, asset in enumerate(self.problem.assets)
+        )
+        required_cash = sum(
+            (asset.package_size + asset.fee) * count
+            for asset, count in zip(self.problem.assets, required_buys)
+        )
+        no_trade_value = state[3] + sum(
+            state[index] * expected_multipliers[index] for index in range(3)
+        )
+        has_deficit = any(required_buys)
+
+        if not has_deficit and all(effect < 0 for effect in (*buy_effects, *sell_effects)):
+            self._controls_examined += 1
+            return no_trade_value, ((0, 0, 0),)
+
+        if (has_deficit and state[3] >= required_cash and
+                all(effect < 0 for effect in (*buy_effects, *sell_effects))):
+            control = tuple(required_buys)
+            if is_admissible(state, control, self.problem):
+                self._controls_examined += 1
+                value = no_trade_value + sum(
+                    buy_effects[index] * required_buys[index] for index in range(3)
+                )
+                return value, (control,)
+
+        sale_limits = tuple(
+            _floor_decimal_ratio(state[index] - asset.minimum, asset.package_size)
+            if not required_buys[index] and state[index] >= asset.minimum else 0
+            for index, asset in enumerate(self.problem.assets)
+        )
+        sale_ranges = tuple(range(limit + 1) for limit in sale_limits)
+
+        best_value: Decimal | None = None
+        best_controls: list[Control] = []
+        for sales in product(*sale_ranges):
+            cash_for_required = state[3] + sum(
+                (asset.package_size - asset.fee) * count
+                for asset, count in zip(self.problem.assets, sales)
+            ) - required_cash
+            if cash_for_required < 0:
+                continue
+
+            extra_buy_limits = tuple(
+                _floor_decimal_ratio(cash_for_required, asset.package_size + asset.fee)
+                if buy_effects[index] == 0 and not sales[index] else 0
+                for index, asset in enumerate(self.problem.assets)
+            )
+            extra_buy_ranges = tuple(range(limit + 1) for limit in extra_buy_limits)
+            for extra_buys in product(*extra_buy_ranges):
+                buys = tuple(required_buys[index] + extra_buys[index] for index in range(3))
+                control = tuple(
+                    buys[index] if buys[index] else -sales[index]
+                    for index in range(3)
+                )
+                if not is_admissible(state, control, self.problem):
+                    continue
+
+                self._controls_examined += 1
+                candidate_value = no_trade_value + sum(
+                    buy_effects[index] * buys[index] + sell_effects[index] * sales[index]
+                    for index in range(3)
+                )
+                if best_value is None or candidate_value > best_value:
+                    best_value = candidate_value
+                    best_controls = [control]
+                elif candidate_value == best_value:
+                    best_controls.append(control)
+
+        return best_value, tuple(best_controls)
 
     def _strategy_node(self, stage: int, state: State) -> dict[str, Any]:
         if stage == len(self.problem.stages) + 1:
@@ -253,3 +365,19 @@ class DPSolver:
             raise ValueError("stage must be a valid 1-based stage or terminal stage")
         if not is_valid_state(state):
             raise ValueError("state must contain four finite nonnegative Decimal values")
+
+
+def _floor_decimal_ratio(numerator: Decimal, denominator: Decimal) -> int:
+    """Compute floor(numerator / denominator) without Decimal division."""
+    numerator_n, numerator_d = numerator.as_integer_ratio()
+    denominator_n, denominator_d = denominator.as_integer_ratio()
+    return (numerator_n * denominator_d) // (numerator_d * denominator_n)
+
+
+def _ceil_decimal_ratio(numerator: Decimal, denominator: Decimal) -> int:
+    """Compute ceil(numerator / denominator) exactly for positive numerator."""
+    numerator_n, numerator_d = numerator.as_integer_ratio()
+    denominator_n, denominator_d = denominator.as_integer_ratio()
+    scaled_numerator = numerator_n * denominator_d
+    scaled_denominator = numerator_d * denominator_n
+    return (scaled_numerator + scaled_denominator - 1) // scaled_denominator
