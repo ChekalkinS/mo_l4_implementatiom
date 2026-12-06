@@ -211,8 +211,140 @@ def run_profile(problem: Any, states: list[tuple], sample_size: int) -> dict[str
     return result
 
 
+def write_incremental_report(path: Path, report: dict[str, Any]) -> None:
+    """Atomically persist all checkpoints collected so far."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_suffix(path.suffix + ".tmp")
+    temporary_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    temporary_path.replace(path)
+
+
+def incremental_profile(
+    problem: Any,
+    states: list[tuple],
+    *,
+    max_roots: int,
+    time_limit_seconds: float | None,
+    output_path: Path,
+) -> dict[str, Any]:
+    """Profile a single shared solver, persisting a checkpoint every 10 roots."""
+    if not 1 <= max_roots <= 200:
+        raise ValueError("max_roots must be between 1 and 200")
+    if time_limit_seconds is not None and time_limit_seconds <= 0:
+        raise ValueError("time_limit_seconds must be positive")
+    temporary_path = output_path.with_suffix(output_path.suffix + ".tmp")
+    if output_path.exists() or temporary_path.exists():
+        raise FileExistsError(f"refusing to overwrite existing profile: {output_path}")
+
+    solver = DPSolver(problem)
+    report: dict[str, Any] = {
+        "mode": "incremental_shared_solver",
+        "unique_stage_two_states": len(states),
+        "state_order": "lexicographic over exact Decimal state tuples",
+        "max_roots": max_roots,
+        "time_limit_seconds": time_limit_seconds,
+        "output_file": str(output_path),
+        "status": "running",
+        "checkpoints": [],
+    }
+    started = perf_counter()
+    completed_roots = 0
+    interval_roots = 0
+    interval_compute_seconds = 0.0
+    last_checkpoint_roots = 0
+    tracemalloc.start()
+
+    def save_checkpoint(*, checkpoint_status: str, partial_interval: bool) -> None:
+        nonlocal interval_roots, interval_compute_seconds
+        stats = solver.stats
+        current_bytes, peak_bytes = tracemalloc.get_traced_memory()
+        checkpoint = {
+            "processed_root_states": completed_roots,
+            "interval_root_states": interval_roots,
+            "partial_interval": partial_interval,
+            "values_entries": len(solver._values),
+            "controls_entries": len(solver._controls),
+            "tracemalloc_current_bytes": current_bytes,
+            "tracemalloc_peak_bytes": peak_bytes,
+            "estimated_cache_bytes": solver.estimated_cache_bytes(),
+            "stage_three_unique_states": dict(stats.states_by_stage).get(3, 0),
+            "scenario_transitions": stats.scenario_transitions,
+            "cache_hits": stats.cache_hits,
+            "controls_examined": stats.controls_examined,
+            "elapsed_seconds": perf_counter() - started,
+            "last_interval_root_compute_seconds": interval_compute_seconds,
+            "status": checkpoint_status,
+        }
+        report["checkpoints"].append(checkpoint)
+        report["status"] = checkpoint_status
+        write_incremental_report(output_path, report)
+        print(json.dumps(checkpoint, ensure_ascii=False), flush=True)
+        interval_roots = 0
+        interval_compute_seconds = 0.0
+
+    try:
+        for state in states[:max_roots]:
+            if (time_limit_seconds is not None and
+                    perf_counter() - started >= time_limit_seconds):
+                report["status"] = "time_limit_reached"
+                if completed_roots > last_checkpoint_roots:
+                    save_checkpoint(checkpoint_status="time_limit_reached", partial_interval=True)
+                else:
+                    if report["checkpoints"]:
+                        report["checkpoints"][-1]["status"] = "time_limit_reached"
+                    write_incremental_report(output_path, report)
+                break
+
+            root_started = perf_counter()
+            solver.value(2, state)
+            interval_compute_seconds += perf_counter() - root_started
+            completed_roots += 1
+            interval_roots += 1
+
+            if completed_roots % 10 == 0:
+                save_checkpoint(checkpoint_status="running", partial_interval=False)
+                last_checkpoint_roots = completed_roots
+
+            if time_limit_seconds is not None and perf_counter() - started >= time_limit_seconds:
+                report["status"] = "time_limit_reached"
+                if completed_roots > last_checkpoint_roots:
+                    save_checkpoint(checkpoint_status="time_limit_reached", partial_interval=True)
+                else:
+                    if report["checkpoints"]:
+                        report["checkpoints"][-1]["status"] = "time_limit_reached"
+                    write_incremental_report(output_path, report)
+                break
+        else:
+            report["status"] = "max_roots_reached"
+            if completed_roots > last_checkpoint_roots:
+                save_checkpoint(checkpoint_status="max_roots_reached", partial_interval=True)
+            else:
+                if report["checkpoints"]:
+                    report["checkpoints"][-1]["status"] = "max_roots_reached"
+                write_incremental_report(output_path, report)
+    except KeyboardInterrupt:
+        report["status"] = "interrupted"
+        if completed_roots > last_checkpoint_roots:
+            save_checkpoint(checkpoint_status="interrupted", partial_interval=True)
+        else:
+            if report["checkpoints"]:
+                report["checkpoints"][-1]["status"] = "interrupted"
+            write_incremental_report(output_path, report)
+    finally:
+        tracemalloc.stop()
+
+    return report
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--incremental", action="store_true", help="use one shared solver and checkpoint every 10 roots")
+    parser.add_argument("--max-roots", type=int, default=200, help="maximum root states in incremental mode (1..200)")
+    parser.add_argument("--time-limit-seconds", type=float, help="stop incremental mode after this wall time")
+    parser.add_argument(
+        "--output", type=Path, default=ROOT / "results" / "profile_dp_incremental.json",
+        help="new JSON report path; existing files are never overwritten",
+    )
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument(
         "--up-to", type=int, choices=(50, 100, 200), default=100,
@@ -225,6 +357,33 @@ def main() -> None:
     args = parser.parse_args()
     problem = load_problem(ROOT / "data" / "variant.json")
     states = stage_two_states(problem)
+    if args.incremental:
+        if args.max_roots < 1 or args.max_roots > 200:
+            parser.error("--max-roots must be between 1 and 200")
+        if args.time_limit_seconds is not None and args.time_limit_seconds <= 0:
+            parser.error("--time-limit-seconds must be positive")
+        report = incremental_profile(
+            problem,
+            states,
+            max_roots=args.max_roots,
+            time_limit_seconds=args.time_limit_seconds,
+            output_path=args.output,
+        )
+        print(json.dumps({
+            "status": report["status"],
+            "processed_root_states": (
+                report["checkpoints"][-1]["processed_root_states"]
+                if report["checkpoints"] else 0
+            ),
+            "checkpoint_count": len(report["checkpoints"]),
+            "output_file": str(args.output),
+        }, ensure_ascii=False, indent=2), flush=True)
+        return
+
+    if args.max_roots != 200 or args.time_limit_seconds is not None:
+        parser.error("--max-roots and --time-limit-seconds require --incremental")
+    if args.output != ROOT / "results" / "profile_dp_incremental.json":
+        parser.error("--output requires --incremental")
     sample_sizes = (
         (args.only,) if args.only is not None else
         tuple(size for size in (10, 25, 50, 100, 200) if size <= args.up_to)
