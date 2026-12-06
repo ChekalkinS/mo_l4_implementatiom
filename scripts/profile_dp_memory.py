@@ -8,6 +8,7 @@ solver or run the full initial-state calculation.
 from __future__ import annotations
 
 import gc
+import argparse
 import json
 from pathlib import Path
 import sys
@@ -171,6 +172,9 @@ def run_profile(problem: Any, states: list[tuple], sample_size: int) -> dict[str
         tracemalloc.stop()
 
     stats = solver.stats
+    stage_three_entries = dict(stats.states_by_stage).get(3, 0)
+    repeated_scenario_transitions = max(0, stats.scenario_transitions - stage_three_entries)
+    structure = cache_object_report(solver)
     result = {
         "sample_states": sample_size,
         "values_entries": len(solver._values),
@@ -179,6 +183,19 @@ def run_profile(problem: Any, states: list[tuple], sample_size: int) -> dict[str
         "tracemalloc_current_bytes": current_bytes,
         "tracemalloc_peak_bytes": peak_bytes,
         "elapsed_seconds": elapsed,
+        "peak_bytes_per_values_entry": peak_bytes / len(solver._values),
+        "cache_graph_bytes_per_values_entry": (
+            structure["unique_cache_object_graph_shallow_bytes"]
+            / len(solver._values)
+        ),
+        "seconds_per_scenario_transition": (
+            elapsed / stats.scenario_transitions if stats.scenario_transitions else None
+        ),
+        "repeated_scenario_transitions": repeated_scenario_transitions,
+        "repeated_scenario_fraction": (
+            repeated_scenario_transitions / stats.scenario_transitions
+            if stats.scenario_transitions else 0.0
+        ),
         "stats": {
             "computed_states": stats.computed_states,
             "states_started": stats.states_started,
@@ -189,19 +206,51 @@ def run_profile(problem: Any, states: list[tuple], sample_size: int) -> dict[str
             "scenario_transitions": stats.scenario_transitions,
             "states_by_stage": dict(stats.states_by_stage),
         },
-        "cache_structure": cache_object_report(solver),
+        "cache_structure": structure,
     }
     return result
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
+        "--up-to", type=int, choices=(50, 100, 200), default=100,
+        help="largest sample to run; includes all smaller configured samples",
+    )
+    selection.add_argument(
+        "--only", type=int, choices=(10, 25, 50, 100, 200),
+        help="run only one sample size, using the same deterministic state list",
+    )
+    args = parser.parse_args()
     problem = load_problem(ROOT / "data" / "variant.json")
     states = stage_two_states(problem)
-    reports = [run_profile(problem, states, size) for size in (10, 25, 50)]
+    sample_sizes = (
+        (args.only,) if args.only is not None else
+        tuple(size for size in (10, 25, 50, 100, 200) if size <= args.up_to)
+    )
+    reports = [run_profile(problem, states, size) for size in sample_sizes]
+    scaling = []
+    for previous, current in zip(reports, reports[1:]):
+        scaling.append({
+            "from_states": previous["sample_states"],
+            "to_states": current["sample_states"],
+            "peak_memory_delta_bytes": (
+                current["tracemalloc_peak_bytes"] - previous["tracemalloc_peak_bytes"]
+            ),
+            "peak_memory_growth_fraction": (
+                current["tracemalloc_peak_bytes"] / previous["tracemalloc_peak_bytes"] - 1
+            ),
+            "elapsed_delta_seconds": current["elapsed_seconds"] - previous["elapsed_seconds"],
+            "elapsed_growth_fraction": (
+                current["elapsed_seconds"] / previous["elapsed_seconds"] - 1
+            ),
+        })
     print(json.dumps({
         "unique_stage_two_states": len(states),
         "sample_order": "lexicographic over exact Decimal state tuples",
         "reports": reports,
+        "scaling_between_adjacent_samples": scaling,
     }, indent=2))
 
 
