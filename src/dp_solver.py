@@ -23,6 +23,11 @@ from src.model import (
     is_valid_state,
 )
 
+CacheKey = tuple[int, int, int, int, int, int] | tuple[int, int, State]
+_CACHE_SCALE = 10_000
+_COMPACT_KEY = 0
+_DECIMAL_KEY = 1
+
 
 @dataclass(frozen=True)
 class SolverStats:
@@ -78,8 +83,8 @@ class DPSolver:
         self.problem = problem
         self.precision = precision
         self.max_states = max_states
-        self._values: dict[tuple[int, State], Decimal | None] = {}
-        self._controls: dict[tuple[int, State], tuple[Control, ...]] = {}
+        self._values: dict[CacheKey, Decimal | None] = {}
+        self._controls: dict[CacheKey, tuple[Control, ...]] = {}
         self._calls = 0
         self._cache_hits = 0
         self._computed_states = 0
@@ -94,7 +99,8 @@ class DPSolver:
         """Return current counters and elapsed wall-clock time."""
         elapsed = 0.0 if self._started_at is None else perf_counter() - self._started_at
         stage_counts: dict[int, int] = {}
-        for stage, _ in self._values:
+        for key in self._values:
+            stage = key[0]
             stage_counts[stage] = stage_counts.get(stage, 0) + 1
         return SolverStats(
             computed_states=self._computed_states,
@@ -112,16 +118,45 @@ class DPSolver:
     def estimated_cache_bytes(self) -> int:
         """Estimate shallow Python memory held by memo dictionaries.
 
-        This intentionally excludes allocator overhead and objects shared with
-        the input problem; use tracemalloc for a process-level measurement.
+        This intentionally excludes scalar objects referenced from the state
+        payload (Decimal components or compact integer units), allocator
+        overhead, and objects shared with the input problem. Use
+        `tracemalloc` and `sys.getsizeof` graph inspection for fuller estimates.
         """
         total = sys.getsizeof(self._values) + sys.getsizeof(self._controls)
         for key, value in self._values.items():
-            total += sys.getsizeof(key) + sys.getsizeof(key[1]) + sys.getsizeof(value)
+            total += sys.getsizeof(key) + sys.getsizeof(value)
+            total += self._cache_key_payload_size(key)
         for key, controls in self._controls.items():
-            total += sys.getsizeof(key) + sys.getsizeof(key[1]) + sys.getsizeof(controls)
+            total += sys.getsizeof(key) + sys.getsizeof(controls)
+            total += self._cache_key_payload_size(key)
             total += sum(sys.getsizeof(control) for control in controls)
         return total
+
+    @staticmethod
+    def _cache_key_payload_size(key: CacheKey) -> int:
+        """Return nested state-tuple size, excluding its scalar components."""
+        if key[1] == _COMPACT_KEY:
+            return 0
+        return sys.getsizeof(key[2])
+
+    @staticmethod
+    def _cache_key(stage: int, state: State) -> CacheKey:
+        """Encode 1e-4-grid states as integer units, with an exact fallback.
+
+        The ratio check uses integer arithmetic and is independent of the
+        active Decimal context. Out-of-grid states retain their Decimal tuple,
+        whose equality and hashing preserve Decimal's numeric equivalence.
+        """
+        scaled: list[int] = []
+        for component in state:
+            numerator, denominator = component.as_integer_ratio()
+            scaled_numerator = numerator * _CACHE_SCALE
+            units, remainder = divmod(scaled_numerator, denominator)
+            if remainder:
+                return (stage, _DECIMAL_KEY, state)
+            scaled.append(units)
+        return (stage, _COMPACT_KEY, scaled[0], scaled[1], scaled[2], scaled[3])
 
     def value(self, stage: int, state: State) -> Decimal:
         """Compute the Bellman value at a 1-based stage and exact state."""
@@ -171,7 +206,7 @@ class DPSolver:
     def _value(self, stage: int, state: State) -> Decimal | None:
         self._calls += 1
         self._current_stage = stage
-        key = (stage, state)
+        key = self._cache_key(stage, state)
         if key in self._values:
             self._cache_hits += 1
             return self._values[key]
@@ -345,7 +380,7 @@ class DPSolver:
         to recover its maximizing controls. That recovery is excluded from the
         DP work counters so repeated strategy inspection does not inflate them.
         """
-        key = (stage, state)
+        key = self._cache_key(stage, state)
         controls = self._controls.get(key)
         if controls is not None:
             return controls
@@ -368,7 +403,7 @@ class DPSolver:
                 "state": [str(value) for value in state],
                 "terminal_capital": str(terminal_value(state, precision=self.precision)),
             }
-        key = (stage, state)
+        key = self._cache_key(stage, state)
         value = self._values.get(key)
         controls = self._controls_for(stage, state) if value is not None else ()
         if value is None or not controls:

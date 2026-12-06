@@ -38,9 +38,11 @@ def cache_object_report(solver: DPSolver) -> dict[str, Any]:
     category_order = (
         "cache dictionaries",
         "outer key tuples",
-        "state tuples",
         "stage integers",
-        "state Decimal objects",
+        "key tag integers",
+        "compact key integers",
+        "fallback state tuples",
+        "fallback state Decimal objects",
         "value Decimal objects",
         "None values",
         "control tuples",
@@ -57,16 +59,29 @@ def cache_object_report(solver: DPSolver) -> dict[str, Any]:
     def stage_add(stage: int, category: str, obj: object) -> None:
         stage_members.setdefault(stage, {}).setdefault(category, {})[id(obj)] = sys.getsizeof(obj)
 
+    def add_key(key: tuple) -> None:
+        stage = key[0]
+        add("outer key tuples", key)
+        add("stage integers", stage)
+        stage_add(stage, "outer key tuples", key)
+        stage_add(stage, "stage integers", stage)
+        add("key tag integers", key[1])
+        stage_add(stage, "key tag integers", key[1])
+        if key[1] == 0:
+            for component in key[2:]:
+                add("compact key integers", component)
+                stage_add(stage, "compact key integers", component)
+        else:
+            state = key[2]
+            add("fallback state tuples", state)
+            stage_add(stage, "fallback state tuples", state)
+            for amount in state:
+                add("fallback state Decimal objects", amount)
+                stage_add(stage, "fallback state Decimal objects", amount)
+
     for key, value in solver._values.items():
-        stage, state = key
-        for category, obj in (("outer key tuples", key),
-                              ("state tuples", state),
-                              ("stage integers", stage)):
-            add(category, obj)
-            stage_add(stage, category, obj)
-        for amount in state:
-            add("state Decimal objects", amount)
-            stage_add(stage, "state Decimal objects", amount)
+        stage = key[0]
+        add_key(key)
         if value is None:
             add("None values", value)
             stage_add(stage, "None values", value)
@@ -77,16 +92,8 @@ def cache_object_report(solver: DPSolver) -> dict[str, Any]:
     # Dicts retain the original key tuple objects. Count those references by id
     # so keys shared between `_values` and `_controls` are included once.
     for key, controls in solver._controls.items():
-        stage, state = key
-        add("outer key tuples", key)
-        add("state tuples", state)
-        add("stage integers", stage)
-        stage_add(stage, "outer key tuples", key)
-        stage_add(stage, "state tuples", state)
-        stage_add(stage, "stage integers", stage)
-        for amount in state:
-            add("state Decimal objects", amount)
-            stage_add(stage, "state Decimal objects", amount)
+        stage = key[0]
+        add_key(key)
         add("control tuples", controls)
         stage_add(stage, "control tuples", controls)
         for control in controls:
@@ -126,8 +133,9 @@ def cache_object_report(solver: DPSolver) -> dict[str, Any]:
         per_stage[str(stage)] = {
             "records": sum(1 for key in solver._values if key[0] == stage),
             "unique_outer_key_tuples": len(groups.get("outer key tuples", {})),
-            "unique_state_tuples": len(groups.get("state tuples", {})),
-            "unique_state_decimals": len(groups.get("state Decimal objects", {})),
+            "unique_state_tuples": len(groups.get("fallback state tuples", {})),
+            "unique_state_decimals": len(groups.get("fallback state Decimal objects", {})),
+            "unique_compact_key_integers": len(groups.get("compact key integers", {})),
             "unique_value_decimals": len(groups.get("value Decimal objects", {})),
             "none_values": len(groups.get("None values", {})),
             "unique_control_tuples": len(groups.get("control tuples", {})),

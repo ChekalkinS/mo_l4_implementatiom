@@ -166,6 +166,65 @@ class DPSolverTests(unittest.TestCase):
         self.assertEqual(solver.stats.cache_entries, entries)
         self.assertEqual(solver.stats.cache_hits, 1)
 
+    def test_variant_states_are_encoded_exactly_on_the_1e4_grid(self):
+        problem = load_problem(Path(__file__).parents[1] / "data" / "variant.json")
+        solver = DPSolver(problem)
+        initial = problem.initial_state
+        first_control = next(generate_admissible_controls(initial, problem))
+        post_trade = apply_trades(initial, first_control, problem)
+        scenario_states = tuple(
+            apply_scenario(post_trade, scenario) for scenario in problem.stages[0]
+        )
+
+        with localcontext() as context:
+            context.prec = 3
+            initial_key = solver._cache_key(1, initial)
+            self.assertEqual(initial_key, (1, 0, 1_000_000, 8_000_000, 4_000_000, 6_000_000))
+            for state in scenario_states:
+                key = solver._cache_key(2, state)
+                self.assertEqual(key[1], 0)
+                encoded = key[2:]
+                for value, units in zip(state, encoded):
+                    numerator, denominator = value.as_integer_ratio()
+                    self.assertEqual(numerator * 10_000, units * denominator)
+
+    def test_compact_cache_distinguishes_states_by_one_grid_unit(self):
+        solver = DPSolver(small_problem())
+        stage = len(solver.problem.stages) + 1
+        first = (D("1"), D("0"), D("0"), D("0"))
+        second = (D("1.0001"), D("0"), D("0"), D("0"))
+        self.assertNotEqual(solver._cache_key(stage, first), solver._cache_key(stage, second))
+        solver.value(stage, first)
+        solver.value(stage, second)
+        self.assertEqual(solver.stats.cache_entries, 2)
+
+    def test_out_of_grid_high_precision_state_uses_exact_fallback(self):
+        solver = DPSolver(small_problem())
+        stage = len(solver.problem.stages) + 1
+        state = (D("1.0000000000000000000000000000000000000001"), D("0"), D("0"), D("0"))
+        with localcontext() as context:
+            context.prec = 6
+            key = solver._cache_key(stage, state)
+            self.assertEqual(key[1], 1)
+            value = solver.value(stage, state)
+        self.assertEqual(value, state[0])
+        self.assertEqual(solver.stats.cache_entries, 1)
+
+    def test_numerically_equal_decimal_formats_share_compact_and_fallback_keys(self):
+        solver = DPSolver(small_problem())
+        stage = len(solver.problem.stages) + 1
+        compact_a = (D("1.25"), D("0"), D("0"), D("0"))
+        compact_b = (D("1.2500"), D("0.00"), D("0E-9"), D("0"))
+        fallback_a = (D("1.00001"), D("0"), D("0"), D("0"))
+        fallback_b = (D("1.0000100"), D("0.0"), D("0E-8"), D("0"))
+
+        self.assertEqual(solver._cache_key(stage, compact_a), solver._cache_key(stage, compact_b))
+        self.assertEqual(solver._cache_key(stage, fallback_a), solver._cache_key(stage, fallback_b))
+        self.assertEqual(solver.value(stage, compact_a), solver.value(stage, compact_b))
+        self.assertEqual(solver.value(stage, fallback_a), solver.value(stage, fallback_b))
+        self.assertEqual(solver.stats.cache_entries, 2)
+        self.assertEqual(solver.stats.cache_hits, 2)
+
     def test_cache_does_not_round_distinct_decimal_states(self):
         solver = DPSolver(small_problem())
         stage = len(solver.problem.stages) + 1
@@ -249,8 +308,8 @@ class DPSolverTests(unittest.TestCase):
         solver = DPSolver(problem)
         state = problem.initial_state
         value = solver.value(3, state)
-        self.assertEqual(solver._values[(3, state)], value)
-        self.assertNotIn((3, state), solver._controls)
+        self.assertEqual(solver._values[solver._cache_key(3, state)], value)
+        self.assertNotIn(solver._cache_key(3, state), solver._controls)
 
     def test_last_stage_buys_only_minimum_required_packages(self):
         problem = load_problem(Path(__file__).parents[1] / "data" / "variant.json")
@@ -319,11 +378,11 @@ class DPSolverTests(unittest.TestCase):
                 expected_value, expected_controls = reference_last_stage(problem, state)
                 solver = DPSolver(problem)
                 self.assertEqual(solver.value(3, state), expected_value)
-                self.assertNotIn((3, state), solver._controls)
+                self.assertNotIn(solver._cache_key(3, state), solver._controls)
                 self.assertEqual(
                     set(solver.optimal_controls(3, state)), set(expected_controls)
                 )
-                self.assertNotIn((3, state), solver._controls)
+                self.assertNotIn(solver._cache_key(3, state), solver._controls)
 
     def test_repeated_lazy_control_recovery_does_not_recompute_bellman_value(self):
         problem = load_problem(Path(__file__).parents[1] / "data" / "variant.json")
@@ -338,14 +397,14 @@ class DPSolverTests(unittest.TestCase):
         after = solver.stats
 
         self.assertEqual(first, second)
-        self.assertEqual(solver._values[(3, state)], value)
+        self.assertEqual(solver._values[solver._cache_key(3, state)], value)
         self.assertEqual(before.computed_states, middle.computed_states)
         self.assertEqual(middle.computed_states, after.computed_states)
         self.assertEqual(before.controls_examined, middle.controls_examined)
         self.assertEqual(middle.controls_examined, after.controls_examined)
         self.assertEqual(before.scenario_transitions, after.scenario_transitions)
         self.assertEqual(before.cache_entries, after.cache_entries)
-        self.assertNotIn((3, state), solver._controls)
+        self.assertNotIn(solver._cache_key(3, state), solver._controls)
 
     def test_lazy_last_stage_recovery_preserves_all_equal_optima(self):
         assets = tuple(Asset(name, D("1"), D("0"), D("1")) for name in ("A", "B", "C"))
@@ -360,7 +419,7 @@ class DPSolverTests(unittest.TestCase):
         self.assertEqual(len(controls), 10)
         _, reference_controls = reference_last_stage(problem, state)
         self.assertEqual(set(controls), set(reference_controls))
-        self.assertNotIn((3, state), solver._controls)
+        self.assertNotIn(solver._cache_key(3, state), solver._controls)
 
     def test_lazy_recovery_uses_solver_decimal_precision_for_all_ties(self):
         assets = tuple(Asset(name, D("1"), D("0"), D("0")) for name in ("A", "B", "C"))
@@ -377,7 +436,7 @@ class DPSolverTests(unittest.TestCase):
         with localcontext() as global_context:
             global_context.prec = 7
             value = solver.value(3, state)
-            self.assertEqual(solver._values[(3, state)], value)
+            self.assertEqual(solver._values[solver._cache_key(3, state)], value)
             with localcontext() as reference_context:
                 reference_context.prec = 50
                 _, reference_controls = reference_last_stage(problem, state)
@@ -386,7 +445,7 @@ class DPSolverTests(unittest.TestCase):
         self.assertEqual(len(reference_controls), 10)
         self.assertEqual(set(controls), set(reference_controls))
         self.assertEqual(len(controls), 10)
-        self.assertNotIn((3, state), solver._controls)
+        self.assertNotIn(solver._cache_key(3, state), solver._controls)
 
     def test_strategy_reconstructs_third_stage_controls_lazily(self):
         two_stage = small_problem()
@@ -409,7 +468,8 @@ class DPSolverTests(unittest.TestCase):
         self.assertTrue(final_nodes)
         self.assertTrue(all(node["optimal_controls"] for node in final_nodes))
         self.assertTrue(all(
-            (3, tuple(D(value) for value in node["state"])) not in solver._controls
+            solver._cache_key(3, tuple(D(value) for value in node["state"]))
+            not in solver._controls
             for node in final_nodes
         ))
 
