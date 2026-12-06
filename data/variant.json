@@ -1,0 +1,25 @@
+{
+  "initial_state": ["100", "800", "400", "600"],
+  "assets": [
+    {"name": "CB1", "package_size": "25", "fee": "1", "minimum": "30"},
+    {"name": "CB2", "package_size": "200", "fee": "14", "minimum": "150"},
+    {"name": "deposit", "package_size": "100", "fee": "5", "minimum": "100"}
+  ],
+  "stages": [
+    [
+      {"name": "favorable", "probability": "0.60", "multipliers": ["1.20", "1.10", "1.07"]},
+      {"name": "neutral", "probability": "0.30", "multipliers": ["1.05", "1.02", "1.03"]},
+      {"name": "negative", "probability": "0.10", "multipliers": ["0.80", "0.95", "1.00"]}
+    ],
+    [
+      {"name": "favorable", "probability": "0.30", "multipliers": ["1.40", "1.15", "1.01"]},
+      {"name": "neutral", "probability": "0.20", "multipliers": ["1.05", "1.00", "1.00"]},
+      {"name": "negative", "probability": "0.50", "multipliers": ["0.60", "0.90", "1.00"]}
+    ],
+    [
+      {"name": "favorable", "probability": "0.40", "multipliers": ["1.15", "1.12", "1.05"]},
+      {"name": "neutral", "probability": "0.40", "multipliers": ["1.05", "1.01", "1.01"]},
+      {"name": "negative", "probability": "0.20", "multipliers": ["0.70", "0.94", "1.00"]}
+    ]
+  ]
+}
