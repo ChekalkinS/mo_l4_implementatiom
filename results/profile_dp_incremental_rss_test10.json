@@ -1,0 +1,35 @@
+{
+  "mode": "incremental_shared_solver",
+  "unique_stage_two_states": 4506,
+  "state_order": "lexicographic over exact Decimal state tuples",
+  "max_roots": 10,
+  "time_limit_seconds": null,
+  "rss_measurement": "current process RSS in bytes; unavailable is represented as null with status and reason",
+  "output_file": "results\\profile_dp_incremental_rss_test10.json",
+  "status": "max_roots_reached",
+  "checkpoints": [
+    {
+      "processed_root_states": 10,
+      "interval_root_states": 10,
+      "partial_interval": false,
+      "values_entries": 23521,
+      "controls_entries": 10,
+      "tracemalloc_current_bytes": 9216260,
+      "tracemalloc_peak_bytes": 9246272,
+      "rss_bytes": 54026240,
+      "rss_status": "available",
+      "rss_method": "psutil",
+      "rss_unavailable_reason": null,
+      "rss_to_tracemalloc_current_ratio": 5.862056843014411,
+      "rss_delta_since_previous_checkpoint_bytes": null,
+      "estimated_cache_bytes": 6205520,
+      "stage_three_unique_states": 23511,
+      "scenario_transitions": 39711,
+      "cache_hits": 16200,
+      "controls_examined": 37054,
+      "elapsed_seconds": 12.058951600003638,
+      "last_interval_root_compute_seconds": 11.561431199981598,
+      "status": "max_roots_reached"
+    }
+  ]
+}

@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import gc
 import argparse
+import ctypes
 import json
+import os
 from pathlib import Path
 import sys
 import tracemalloc
@@ -219,6 +221,59 @@ def write_incremental_report(path: Path, report: dict[str, Any]) -> None:
     temporary_path.replace(path)
 
 
+def process_rss() -> dict[str, Any]:
+    """Return current resident set size, or an explicit unavailable status."""
+    try:
+        import psutil  # type: ignore[import-not-found]
+    except ImportError:
+        psutil = None
+    if psutil is not None:
+        try:
+            return {"bytes": int(psutil.Process(os.getpid()).memory_info().rss),
+                    "status": "available", "method": "psutil"}
+        except Exception as exc:
+            psutil_error = f"psutil: {type(exc).__name__}: {exc}"
+    else:
+        psutil_error = "psutil is not installed"
+
+    if sys.platform == "win32":
+        class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_ulong), ("PageFaultCount", ctypes.c_ulong),
+                ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
+                ("PrivateUsage", ctypes.c_size_t),
+            ]
+        try:
+            counters = PROCESS_MEMORY_COUNTERS_EX()
+            counters.cb = ctypes.sizeof(counters)
+            psapi = ctypes.WinDLL("psapi", use_last_error=True)
+            get_info = psapi.GetProcessMemoryInfo
+            get_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESS_MEMORY_COUNTERS_EX), ctypes.c_ulong]
+            get_info.restype = ctypes.c_int
+            handle = ctypes.windll.kernel32.GetCurrentProcess()
+            if get_info(handle, ctypes.byref(counters), counters.cb):
+                return {"bytes": int(counters.WorkingSetSize), "status": "available",
+                        "method": "Windows GetProcessMemoryInfo (WorkingSetSize)"}
+            win_error = ctypes.get_last_error()
+            raise OSError(win_error, ctypes.FormatError(win_error))
+        except Exception as exc:
+            return {"bytes": None, "status": "unavailable",
+                    "method": "Windows GetProcessMemoryInfo",
+                    "reason": f"{psutil_error}; {type(exc).__name__}: {exc}"}
+
+    # Linux exposes current RSS in resident pages in /proc/self/statm.
+    try:
+        resident_pages = int(Path("/proc/self/statm").read_text().split()[1])
+        return {"bytes": resident_pages * os.sysconf("SC_PAGE_SIZE"),
+                "status": "available", "method": "/proc/self/statm"}
+    except Exception as exc:
+        return {"bytes": None, "status": "unavailable", "method": None,
+                "reason": f"{psutil_error}; {type(exc).__name__}: {exc}"}
+
+
 def incremental_profile(
     problem: Any,
     states: list[tuple],
@@ -228,8 +283,8 @@ def incremental_profile(
     output_path: Path,
 ) -> dict[str, Any]:
     """Profile a single shared solver, persisting a checkpoint every 10 roots."""
-    if not 1 <= max_roots <= 200:
-        raise ValueError("max_roots must be between 1 and 200")
+    if not 1 <= max_roots <= 500:
+        raise ValueError("max_roots must be between 1 and 500")
     if time_limit_seconds is not None and time_limit_seconds <= 0:
         raise ValueError("time_limit_seconds must be positive")
     temporary_path = output_path.with_suffix(output_path.suffix + ".tmp")
@@ -243,6 +298,7 @@ def incremental_profile(
         "state_order": "lexicographic over exact Decimal state tuples",
         "max_roots": max_roots,
         "time_limit_seconds": time_limit_seconds,
+        "rss_measurement": "current process RSS in bytes; unavailable is represented as null with status and reason",
         "output_file": str(output_path),
         "status": "running",
         "checkpoints": [],
@@ -252,12 +308,15 @@ def incremental_profile(
     interval_roots = 0
     interval_compute_seconds = 0.0
     last_checkpoint_roots = 0
+    last_checkpoint_rss: int | None = None
     tracemalloc.start()
 
     def save_checkpoint(*, checkpoint_status: str, partial_interval: bool) -> None:
-        nonlocal interval_roots, interval_compute_seconds
+        nonlocal interval_roots, interval_compute_seconds, last_checkpoint_rss
         stats = solver.stats
         current_bytes, peak_bytes = tracemalloc.get_traced_memory()
+        rss = process_rss()
+        rss_bytes = rss["bytes"]
         checkpoint = {
             "processed_root_states": completed_roots,
             "interval_root_states": interval_roots,
@@ -266,6 +325,17 @@ def incremental_profile(
             "controls_entries": len(solver._controls),
             "tracemalloc_current_bytes": current_bytes,
             "tracemalloc_peak_bytes": peak_bytes,
+            "rss_bytes": rss_bytes,
+            "rss_status": rss["status"],
+            "rss_method": rss.get("method"),
+            "rss_unavailable_reason": rss.get("reason"),
+            "rss_to_tracemalloc_current_ratio": (
+                rss_bytes / current_bytes if rss_bytes is not None and current_bytes else None
+            ),
+            "rss_delta_since_previous_checkpoint_bytes": (
+                rss_bytes - last_checkpoint_rss
+                if rss_bytes is not None and last_checkpoint_rss is not None else None
+            ),
             "estimated_cache_bytes": solver.estimated_cache_bytes(),
             "stage_three_unique_states": dict(stats.states_by_stage).get(3, 0),
             "scenario_transitions": stats.scenario_transitions,
@@ -279,6 +349,8 @@ def incremental_profile(
         report["status"] = checkpoint_status
         write_incremental_report(output_path, report)
         print(json.dumps(checkpoint, ensure_ascii=False), flush=True)
+        if rss_bytes is not None:
+            last_checkpoint_rss = rss_bytes
         interval_roots = 0
         interval_compute_seconds = 0.0
 
@@ -339,7 +411,7 @@ def incremental_profile(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--incremental", action="store_true", help="use one shared solver and checkpoint every 10 roots")
-    parser.add_argument("--max-roots", type=int, default=200, help="maximum root states in incremental mode (1..200)")
+    parser.add_argument("--max-roots", type=int, default=500, help="maximum root states in incremental mode (1..500)")
     parser.add_argument("--time-limit-seconds", type=float, help="stop incremental mode after this wall time")
     parser.add_argument(
         "--output", type=Path, default=ROOT / "results" / "profile_dp_incremental.json",
@@ -358,8 +430,8 @@ def main() -> None:
     problem = load_problem(ROOT / "data" / "variant.json")
     states = stage_two_states(problem)
     if args.incremental:
-        if args.max_roots < 1 or args.max_roots > 200:
-            parser.error("--max-roots must be between 1 and 200")
+        if args.max_roots < 1 or args.max_roots > 500:
+            parser.error("--max-roots must be between 1 and 500")
         if args.time_limit_seconds is not None and args.time_limit_seconds <= 0:
             parser.error("--time-limit-seconds must be positive")
         report = incremental_profile(
@@ -380,7 +452,7 @@ def main() -> None:
         }, ensure_ascii=False, indent=2), flush=True)
         return
 
-    if args.max_roots != 200 or args.time_limit_seconds is not None:
+    if args.max_roots != 500 or args.time_limit_seconds is not None:
         parser.error("--max-roots and --time-limit-seconds require --incremental")
     if args.output != ROOT / "results" / "profile_dp_incremental.json":
         parser.error("--output requires --incremental")
