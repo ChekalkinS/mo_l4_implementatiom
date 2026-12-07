@@ -1,13 +1,16 @@
 """Tests for the investment portfolio's one-step computational kernel."""
 
-from decimal import Decimal as D
+from decimal import Decimal as D, localcontext
 from itertools import product
 import json
 from pathlib import Path
+from random import Random
 import tempfile
 import unittest
 
 from src.model import (
+    Asset,
+    Problem,
     apply_scenario,
     apply_trades,
     generate_admissible_controls,
@@ -18,6 +21,26 @@ from src.model import (
 
 
 DATA = Path(__file__).parents[1] / "data" / "variant.json"
+
+
+def generate_legacy_controls(state, problem):
+    sell_limits = [
+        max(0, int((state[i] - asset.minimum) // asset.package_size))
+        for i, asset in enumerate(problem.assets)
+    ]
+    for sells in product(*(range(limit + 1) for limit in sell_limits)):
+        cash_after_sales = state[3] + sum(
+            (asset.package_size - asset.fee) * count
+            for asset, count in zip(problem.assets, sells)
+        )
+        buy_limits = [
+            0 if sells[i] else max(0, int(cash_after_sales // (asset.package_size + asset.fee)))
+            for i, asset in enumerate(problem.assets)
+        ]
+        for buys in product(*(range(limit + 1) for limit in buy_limits)):
+            control = tuple(buys[i] if buys[i] else -sells[i] for i in range(3))
+            if is_admissible(state, control, problem):
+                yield control
 
 
 class PortfolioModelTests(unittest.TestCase):
@@ -115,6 +138,47 @@ class PortfolioModelTests(unittest.TestCase):
             if is_admissible(state, control, self.problem)
         }
         self.assertEqual(generated, brute)
+
+    def test_generator_preserves_legacy_control_order(self):
+        state = self.problem.initial_state
+        states = [
+            state,
+            (D("100"), D("800"), D("400"), D("0")),
+            (D("24"), D("190"), D("100"), D("25")),
+            (D("29.9999"), D("149.9999"), D("99.9999"), D("344.9999")),
+            (D("29.9999"), D("149.9999"), D("99.9999"), D("345")),
+        ]
+        for control in ((0, 0, 0), (1, -1, 1), (-2, 1, -1)):
+            after_trades = apply_trades(state, control, self.problem)
+            for scenario in self.problem.stages[0]:
+                stage_two = apply_scenario(after_trades, scenario)
+                states.append(stage_two)
+                for next_scenario in self.problem.stages[1]:
+                    states.append(apply_scenario(stage_two, next_scenario))
+        random = Random(31)
+        states.extend(
+            tuple(D(random.randrange(bound)) / 100 for bound in (20000, 110000, 55000, 80000))
+            for _ in range(15)
+        )
+        for state in states:
+            with self.subTest(state=state):
+                generated = list(generate_admissible_controls(state, self.problem))
+                self.assertEqual(generated, list(generate_legacy_controls(state, self.problem)))
+                self.assertEqual(len(generated), len(set(generated)))
+                self.assertTrue(all(is_admissible(state, control, self.problem) for control in generated))
+
+    def test_generator_preserves_legacy_rounding_with_low_precision(self):
+        state = (D("19.6"), D("96.1"), D("65"), D("130"))
+        problem = Problem(state, (
+            Asset("A", D("36"), D("0"), D("20")),
+            Asset("B", D("40"), D("0.18"), D("20")),
+            Asset("C", D("58"), D("0.17"), D("20")),
+        ), ())
+        with localcontext() as context:
+            context.prec = 3
+            expected = list(generate_legacy_controls(state, problem))
+            self.assertIn((2, 0, 1), expected)
+            self.assertEqual(list(generate_admissible_controls(state, problem)), expected)
 
     def test_initial_generator_matches_independent_complete_enumeration(self):
         state = self.problem.initial_state

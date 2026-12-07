@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, getcontext
 from itertools import product
 import json
 from pathlib import Path
@@ -145,11 +145,38 @@ def apply_trades(state: State, control: Control, problem: Problem) -> State:
     return (*post_assets, cash)
 
 
+def _can_reorder_cash_arithmetic(cash: Decimal, assets: tuple[Asset, ...], sell_limits: list[int]) -> bool:
+    """Check that regrouping the cash terms cannot change Decimal rounding."""
+    prices = tuple(value for asset in assets for value in (asset.package_size, asset.fee))
+    lowest_place = min(value.as_tuple().exponent for value in (cash, *prices))
+    highest_price = max(value.adjusted() for value in prices)
+    sell_count_digits = Decimal(max(sell_limits)).adjusted() + 1
+    # Allow for package price plus fee, multiplication by the sell count,
+    # and adding cash and up to three sales or purchases.
+    highest_place = max(cash.adjusted(), highest_price + sell_count_digits + 1) + 2
+    context = getcontext()
+    return (
+        context.Emin <= lowest_place
+        and highest_place <= context.Emax
+        and highest_place - lowest_place + 1 <= context.prec
+    )
+
+
+def _legacy_purchase_vectors(
+    cash: Decimal, assets: tuple[Asset, ...], sells: Control
+) -> Iterable[Control]:
+    limits = [
+        0 if sold else max(0, int(cash // (asset.package_size + asset.fee)))
+        for sold, asset in zip(sells, assets)
+    ]
+    return product(*(range(limit + 1) for limit in limits))
+
+
 def generate_admissible_controls(state: State, problem: Problem) -> Iterable[Control]:
     """Yield all admissible integer package vectors in deterministic order.
 
     Sells are bounded by each asset's post-trade minimum. For each sell vector,
-    purchases are bounded by the cash available after sales.
+    each purchase is bounded by the cash left after earlier purchases.
     """
     if not is_valid_state(state):
         raise ValueError("state values must be finite and nonnegative")
@@ -157,19 +184,34 @@ def generate_admissible_controls(state: State, problem: Problem) -> Iterable[Con
         max(0, int((state[i] - asset.minimum) // asset.package_size))
         for i, asset in enumerate(problem.assets)
     ]
+    can_reorder_cash = _can_reorder_cash_arithmetic(state[3], problem.assets, sell_limits)
+    if can_reorder_cash:
+        cost_1, cost_2, cost_3 = (asset.package_size + asset.fee for asset in problem.assets)
     for sells in product(*(range(limit + 1) for limit in sell_limits)):
         cash_after_sales = state[3] + sum(
             (asset.package_size - asset.fee) * count
             for asset, count in zip(problem.assets, sells)
         )
-        buy_limits = [
-            0 if sells[i] else max(0, int(cash_after_sales // (asset.package_size + asset.fee)))
-            for i, asset in enumerate(problem.assets)
-        ]
-        for buys in product(*(range(limit + 1) for limit in buy_limits)):
-            control = tuple(buys[i] if buys[i] else -sells[i] for i in range(3))
-            if is_admissible(state, control, problem):
-                yield control  # type: ignore[misc]
+        sold_1, sold_2, sold_3 = sells
+        if not can_reorder_cash:
+            for bought_1, bought_2, bought_3 in _legacy_purchase_vectors(cash_after_sales, problem.assets, sells):
+                control = (bought_1 - sold_1, bought_2 - sold_2, bought_3 - sold_3)
+                if is_admissible(state, control, problem):
+                    yield control
+            continue
+        if cash_after_sales < ZERO:
+            continue
+        limit_1 = 0 if sold_1 else int(cash_after_sales // cost_1)
+        for bought_1 in range(limit_1 + 1):
+            cash_after_1 = cash_after_sales - cost_1 * bought_1
+            limit_2 = 0 if sold_2 else int(cash_after_1 // cost_2)
+            for bought_2 in range(limit_2 + 1):
+                cash_after_2 = cash_after_1 - cost_2 * bought_2
+                limit_3 = 0 if sold_3 else int(cash_after_2 // cost_3)
+                for bought_3 in range(limit_3 + 1):
+                    control = (bought_1 - sold_1, bought_2 - sold_2, bought_3 - sold_3)
+                    if is_admissible(state, control, problem):
+                        yield control
 
 
 def apply_scenario(post_trade_state: State, scenario: Scenario) -> State:
