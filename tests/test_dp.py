@@ -311,6 +311,137 @@ class DPSolverTests(unittest.TestCase):
         self.assertEqual(solver._values[solver._cache_key(3, state)], value)
         self.assertNotIn(solver._cache_key(3, state), solver._controls)
 
+    def test_unlimited_final_stage_cache_reports_hits_and_preserves_default(self):
+        problem = small_problem()
+        state = (D("1"), D("1"), D("1"), D("2"))
+        default_solver = DPSolver(problem)
+        explicit_solver = DPSolver(problem, max_stage3_cache_entries=None)
+
+        self.assertEqual(default_solver.value(2, state), explicit_solver.value(2, state))
+        self.assertEqual(default_solver.value(2, state), explicit_solver.value(2, state))
+        self.assertEqual(default_solver._values, explicit_solver._values)
+        self.assertEqual(default_solver._controls, explicit_solver._controls)
+        self.assertEqual(default_solver.stats.final_stage_cache_hits, 1)
+        self.assertEqual(default_solver.stats.final_stage_cache_misses, 1)
+        self.assertEqual(default_solver.stats.final_stage_cache_evictions, 0)
+        self.assertEqual(default_solver.stats.final_stage_cache_max_size, 1)
+
+    def test_final_stage_lru_evicts_least_recently_used_and_recomputes(self):
+        problem = small_problem()
+        states = (
+            (D("1"), D("1"), D("1"), D("2")),
+            (D("1.1"), D("1"), D("1"), D("2")),
+            (D("1.2"), D("1"), D("1"), D("2")),
+        )
+        solver = DPSolver(problem, max_stage3_cache_entries=2)
+        reference = DPSolver(problem)
+
+        values = {state: reference.value(2, state) for state in states}
+        self.assertEqual(solver.value(2, states[0]), values[states[0]])
+        self.assertEqual(solver.value(2, states[1]), values[states[1]])
+        self.assertEqual(solver.value(2, states[0]), values[states[0]])  # refresh state 0
+        self.assertEqual(solver.value(2, states[2]), values[states[2]])  # evicts state 1
+
+        keys = [solver._cache_key(2, state) for state in states]
+        self.assertIn(keys[0], solver._values)
+        self.assertNotIn(keys[1], solver._values)
+        self.assertIn(keys[2], solver._values)
+        self.assertEqual(solver.value(2, states[1]), values[states[1]])
+        self.assertLessEqual(solver.stats.final_stage_cache_max_size, 2)
+        self.assertEqual(solver.stats.final_stage_cache_max_size, 2)
+        self.assertEqual(solver.stats.final_stage_cache_evictions, 2)
+        self.assertEqual(solver.stats.final_stage_cache_misses, 4)
+        self.assertEqual(solver.stats.final_stage_cache_hits, 1)
+        self.assertEqual(solver.stats.final_stage_value_computations, 4)
+
+    def test_zero_final_stage_cache_disables_storage_not_computation(self):
+        problem = small_problem()
+        state = problem.initial_state
+        limited = DPSolver(problem, max_stage3_cache_entries=0)
+        unlimited = DPSolver(problem)
+
+        self.assertEqual(limited.value(2, state), unlimited.value(2, state))
+        self.assertEqual(limited.value(2, state), unlimited.value(2, state))
+        self.assertEqual(limited.stats.final_stage_cache_max_size, 0)
+        self.assertEqual(limited.stats.final_stage_cache_hits, 0)
+        self.assertEqual(limited.stats.final_stage_cache_misses, 2)
+        self.assertEqual(limited.stats.final_stage_value_computations, 2)
+        self.assertFalse(any(key[0] == 2 for key in limited._values))
+
+    def test_bounded_final_stage_cache_preserves_controls_and_other_stage_values(self):
+        problem = load_problem(Path(__file__).parents[1] / "data" / "variant.json")
+        solver = DPSolver(problem, max_stage3_cache_entries=1)
+        state = problem.initial_state
+
+        value = solver.value(2, state)
+        stage_two_key = solver._cache_key(2, state)
+        stage_three_keys = [key for key in solver._values if key[0] == 3]
+        self.assertIn(stage_two_key, solver._values)
+        self.assertIn(stage_two_key, solver._controls)
+        self.assertEqual(solver._values[stage_two_key], value)
+        self.assertLessEqual(len(stage_three_keys), 1)
+
+    def test_bounded_final_stage_cache_restores_strategy_after_evictions(self):
+        problem = small_problem()
+        limited = DPSolver(problem, max_stage3_cache_entries=1)
+        unlimited = DPSolver(problem)
+
+        limited_strategy = limited.strategy()
+        unlimited_strategy = unlimited.strategy()
+        self.assertEqual(limited_strategy, unlimited_strategy)
+        self.assertGreater(limited.stats.final_stage_cache_evictions, 0)
+        self.assertLessEqual(limited.stats.final_stage_cache_max_size, 1)
+
+    def test_bounded_final_stage_cache_preserves_all_equal_optima(self):
+        assets = tuple(Asset(name, D("1"), D("0"), D("1")) for name in ("A", "B", "C"))
+        fixed = (Scenario("fixed", D("1"), (D("1"), D("1"), D("1"))),)
+        problem = Problem((D("1"), D("1"), D("1"), D("2")), assets,
+                          (fixed, fixed, fixed))
+        state = problem.initial_state
+        reference = DPSolver(problem)
+        limited = DPSolver(problem, max_stage3_cache_entries=0)
+
+        reference_controls = reference.optimal_controls(3, state)
+        self.assertEqual(limited.value(3, state), reference.value(3, state))
+        self.assertEqual(set(limited.optimal_controls(3, state)), set(reference_controls))
+        self.assertEqual(len(limited.optimal_controls(3, state)), 10)
+
+    def test_bounded_cache_recomputation_keeps_decimal_precision_and_ties(self):
+        assets = tuple(Asset(name, D("1"), D("0"), D("0")) for name in ("A", "B", "C"))
+        fixed = (Scenario("fixed", D("1"), (D("1"), D("1"), D("1"))),)
+        problem = Problem(
+            (D("0.1234567890123456789012345678901234567890123456"),
+             D("0.2345678901234567890123456789012345678901234567"),
+             D("0.3456789012345678901234567890123456789012345678"), D("2")),
+            assets, (fixed, fixed, fixed),
+        )
+        state = problem.initial_state
+        other_state = (state[0], state[1], state[2], D("3"))
+        solver = DPSolver(problem, precision=50, max_stage3_cache_entries=1)
+
+        with localcontext() as reference_context:
+            reference_context.prec = 50
+            expected_value, expected_controls = reference_last_stage(problem, state)
+        with localcontext() as context:
+            context.prec = 7
+            actual_value = solver.value(3, state)
+            solver.value(3, other_state)  # evict `state`
+            recomputed_value = solver.value(3, state)
+            controls = solver.optimal_controls(3, state)
+
+        self.assertEqual(actual_value, expected_value)
+        self.assertEqual(recomputed_value, expected_value)
+        self.assertEqual(set(controls), set(expected_controls))
+        self.assertEqual(len(controls), 10)
+        self.assertGreater(solver.stats.final_stage_cache_evictions, 0)
+
+    def test_invalid_final_stage_cache_limits_are_rejected(self):
+        problem = small_problem()
+        for invalid in (-1, 1.5, True):
+            with self.subTest(limit=invalid):
+                with self.assertRaises(ValueError):
+                    DPSolver(problem, max_stage3_cache_entries=invalid)
+
     def test_last_stage_buys_only_minimum_required_packages(self):
         problem = load_problem(Path(__file__).parents[1] / "data" / "variant.json")
         state = (D("24"), D("684"), D("400"), D("648"))

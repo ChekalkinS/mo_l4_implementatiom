@@ -10,6 +10,7 @@ from __future__ import annotations
 import gc
 import argparse
 import ctypes
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -159,9 +160,16 @@ def cache_object_report(solver: DPSolver) -> dict[str, Any]:
     }
 
 
-def run_profile(problem: Any, states: list[tuple], sample_size: int) -> dict[str, Any]:
+def run_profile(
+    problem: Any,
+    states: list[tuple],
+    sample_size: int,
+    *,
+    stage3_cache_limit: int | None = None,
+    include_cache_structure: bool = True,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Run one isolated sample and inspect the resulting caches."""
-    solver = DPSolver(problem)
+    solver = DPSolver(problem, max_stage3_cache_entries=stage3_cache_limit)
     gc.collect()
     tracemalloc.start()
     started = perf_counter()
@@ -170,25 +178,45 @@ def run_profile(problem: Any, states: list[tuple], sample_size: int) -> dict[str
             solver.value(2, state)
         elapsed = perf_counter() - started
         current_bytes, peak_bytes = tracemalloc.get_traced_memory()
+        rss = process_rss()
     finally:
         tracemalloc.stop()
 
     stats = solver.stats
     stage_three_entries = dict(stats.states_by_stage).get(3, 0)
-    repeated_scenario_transitions = max(0, stats.scenario_transitions - stage_three_entries)
-    structure = cache_object_report(solver)
+    repeated_scenario_transitions = (
+        max(0, stats.scenario_transitions - stage_three_entries)
+        if stage3_cache_limit is None else None
+    )
+    structure = cache_object_report(solver) if include_cache_structure else None
+    root_results = []
+    for state in states[:sample_size]:
+        root_key = solver._cache_key(2, state)
+        root_results.append({
+            "state": [str(value) for value in state],
+            "value": str(solver._values[root_key]),
+            "optimal_controls": [list(control) for control in solver._controls[root_key]],
+        })
+    serialized_results = json.dumps(root_results, separators=(",", ":"), ensure_ascii=True)
+    root_result_digest = hashlib.sha256(serialized_results.encode("ascii")).hexdigest()
     result = {
         "sample_states": sample_size,
+        "processed_root_states": sample_size,
+        "stage3_cache_limit": stage3_cache_limit,
         "values_entries": len(solver._values),
         "controls_entries": len(solver._controls),
+        "stage3_values_resident": stage_three_entries,
         "estimated_cache_bytes": solver.estimated_cache_bytes(),
         "tracemalloc_current_bytes": current_bytes,
         "tracemalloc_peak_bytes": peak_bytes,
+        "rss_bytes": rss["bytes"],
+        "rss_status": rss["status"],
+        "rss_method": rss.get("method"),
         "elapsed_seconds": elapsed,
         "peak_bytes_per_values_entry": peak_bytes / len(solver._values),
         "cache_graph_bytes_per_values_entry": (
             structure["unique_cache_object_graph_shallow_bytes"]
-            / len(solver._values)
+            / len(solver._values) if structure is not None else None
         ),
         "seconds_per_scenario_transition": (
             elapsed / stats.scenario_transitions if stats.scenario_transitions else None
@@ -196,7 +224,8 @@ def run_profile(problem: Any, states: list[tuple], sample_size: int) -> dict[str
         "repeated_scenario_transitions": repeated_scenario_transitions,
         "repeated_scenario_fraction": (
             repeated_scenario_transitions / stats.scenario_transitions
-            if stats.scenario_transitions else 0.0
+            if repeated_scenario_transitions is not None and stats.scenario_transitions
+            else 0.0 if repeated_scenario_transitions is not None else None
         ),
         "stats": {
             "computed_states": stats.computed_states,
@@ -207,10 +236,89 @@ def run_profile(problem: Any, states: list[tuple], sample_size: int) -> dict[str
             "controls_examined": stats.controls_examined,
             "scenario_transitions": stats.scenario_transitions,
             "states_by_stage": dict(stats.states_by_stage),
+            "final_stage_cache_hits": stats.final_stage_cache_hits,
+            "final_stage_cache_misses": stats.final_stage_cache_misses,
+            "final_stage_cache_evictions": stats.final_stage_cache_evictions,
+            "final_stage_value_computations": stats.final_stage_value_computations,
+            "final_stage_cache_max_size": stats.final_stage_cache_max_size,
         },
         "cache_structure": structure,
+        "root_results_sha256": root_result_digest,
+        "last_root_value": root_results[-1]["value"] if root_results else None,
     }
-    return result
+    return result, root_results
+
+
+def run_stage3_cache_experiment(problem: Any, states: list[tuple]) -> dict[str, Any]:
+    """Compare independent solver instances on the same first 100 roots."""
+    limits = (None, 10_000, 50_000, 100_000, 250_000)
+    reports = []
+    reference_results: list[dict[str, Any]] | None = None
+    unique_final_stage_states = None
+    for limit in limits:
+        gc.collect()
+        report, root_results = run_profile(
+            problem, states, 100, stage3_cache_limit=limit,
+            include_cache_structure=False,
+        )
+        if reference_results is None:
+            reference_results = root_results
+            unique_final_stage_states = report["stats"]["states_by_stage"].get(3, 0)
+            report["matches_unlimited_values_and_controls"] = True
+            report["mismatch_root_indices"] = []
+        else:
+            mismatch_indices = [
+                index for index, (expected, actual)
+                in enumerate(zip(reference_results, root_results), start=1)
+                if expected != actual
+            ]
+            report["matches_unlimited_values_and_controls"] = (
+                not mismatch_indices and len(reference_results) == len(root_results)
+            )
+            report["mismatch_root_indices"] = mismatch_indices[:10]
+        report["unique_final_stage_states_reference"] = unique_final_stage_states
+        report["repeated_scenario_transitions"] = (
+            max(0, report["stats"]["scenario_transitions"] - unique_final_stage_states)
+            if unique_final_stage_states is not None else None
+        )
+        report["repeated_scenario_fraction"] = (
+            report["repeated_scenario_transitions"] / report["stats"]["scenario_transitions"]
+            if report["repeated_scenario_transitions"] is not None
+            and report["stats"]["scenario_transitions"] else None
+        )
+        reports.append(report)
+        print(json.dumps({
+            "stage3_cache_limit": limit,
+            "sample_states": report["sample_states"],
+            "processed_root_states": report["processed_root_states"],
+            "values_entries": report["values_entries"],
+            "stage3_cache_hits": report["stats"]["final_stage_cache_hits"],
+            "stage3_cache_misses": report["stats"]["final_stage_cache_misses"],
+            "stage3_cache_evictions": report["stats"]["final_stage_cache_evictions"],
+            "stage3_cache_max_size": report["stats"]["final_stage_cache_max_size"],
+            "tracemalloc_current_bytes": report["tracemalloc_current_bytes"],
+            "tracemalloc_peak_bytes": report["tracemalloc_peak_bytes"],
+            "rss_bytes": report["rss_bytes"],
+            "elapsed_seconds": report["elapsed_seconds"],
+            "last_root_value": report["last_root_value"],
+            "matches_unlimited_values_and_controls": report[
+                "matches_unlimited_values_and_controls"
+            ],
+        }, ensure_ascii=False), flush=True)
+        del root_results
+    return {
+        "mode": "stage3_cache_limit_comparison",
+        "sample_size": 100,
+        "root_order": "first 100 states from the shared lexicographic stage-two list",
+        "independent_solver_per_limit": True,
+        "rss_comparability_note": (
+            "Modes use separate solver objects sequentially in this process; gc.collect() runs "
+            "between modes, but the Python allocator may retain pages, so tracemalloc peaks "
+            "are the cleaner cross-mode memory comparison."
+        ),
+        "limits": list(limits),
+        "reports": reports,
+    }
 
 
 def write_incremental_report(path: Path, report: dict[str, Any]) -> None:
@@ -411,6 +519,14 @@ def incremental_profile(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--incremental", action="store_true", help="use one shared solver and checkpoint every 10 roots")
+    parser.add_argument(
+        "--compare-stage3-cache", action="store_true",
+        help="profile independent solvers on the first 100 roots with limits None, 10000, 50000, 100000, 250000",
+    )
+    parser.add_argument(
+        "--stage3-cache-limit", type=int,
+        help="maximum cached final-stage values for each solver (0 disables storage)",
+    )
     parser.add_argument("--max-roots", type=int, default=500, help="maximum root states in incremental mode (1..500)")
     parser.add_argument("--time-limit-seconds", type=float, help="stop incremental mode after this wall time")
     parser.add_argument(
@@ -430,6 +546,8 @@ def main() -> None:
     problem = load_problem(ROOT / "data" / "variant.json")
     states = stage_two_states(problem)
     if args.incremental:
+        if args.compare_stage3_cache or args.stage3_cache_limit is not None:
+            parser.error("stage-3 cache options cannot be combined with --incremental")
         if args.max_roots < 1 or args.max_roots > 500:
             parser.error("--max-roots must be between 1 and 500")
         if args.time_limit_seconds is not None and args.time_limit_seconds <= 0:
@@ -452,6 +570,22 @@ def main() -> None:
         }, ensure_ascii=False, indent=2), flush=True)
         return
 
+    if args.compare_stage3_cache:
+        if args.stage3_cache_limit is not None:
+            parser.error("--stage3-cache-limit cannot be combined with --compare-stage3-cache")
+        if args.max_roots != 500 or args.time_limit_seconds is not None:
+            parser.error("--max-roots and --time-limit-seconds require --incremental")
+        if args.only is not None or args.up_to != 100:
+            parser.error("--compare-stage3-cache always uses the first 100 roots")
+        if args.output != ROOT / "results" / "profile_dp_incremental.json":
+            parser.error("--output requires --incremental")
+        report = run_stage3_cache_experiment(problem, states)
+        print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
+        return
+
+    if args.stage3_cache_limit is not None and args.stage3_cache_limit < 0:
+        parser.error("--stage3-cache-limit must be nonnegative")
+
     if args.max_roots != 500 or args.time_limit_seconds is not None:
         parser.error("--max-roots and --time-limit-seconds require --incremental")
     if args.output != ROOT / "results" / "profile_dp_incremental.json":
@@ -460,7 +594,13 @@ def main() -> None:
         (args.only,) if args.only is not None else
         tuple(size for size in (10, 25, 50, 100, 200) if size <= args.up_to)
     )
-    reports = [run_profile(problem, states, size) for size in sample_sizes]
+    reports = [
+        run_profile(
+            problem, states, size,
+            stage3_cache_limit=args.stage3_cache_limit,
+        )[0]
+        for size in sample_sizes
+    ]
     scaling = []
     for previous, current in zip(reports, reports[1:]):
         scaling.append({

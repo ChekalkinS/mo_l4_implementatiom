@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from itertools import product
@@ -43,6 +44,11 @@ class SolverStats:
     elapsed_seconds: float
     current_stage: int | None
     states_by_stage: tuple[tuple[int, int], ...]
+    final_stage_cache_hits: int
+    final_stage_cache_misses: int
+    final_stage_cache_evictions: int
+    final_stage_value_computations: int
+    final_stage_cache_max_size: int
 
 
 class ComputationLimitExceeded(RuntimeError):
@@ -71,26 +77,42 @@ class DPSolver:
     the final decision stage, controls are reconstructed on demand to keep the
     value cache compact. The control generator's deterministic order is also
     used to choose the first control for display.
+    `max_stage3_cache_entries` optionally bounds final-decision values with LRU;
+    `None` preserves unlimited caching and zero disables storage.
     `max_states` is an optional diagnostic stop, never a pruning rule.
     """
 
     def __init__(self, problem: Problem, *, precision: int = 50,
-                 max_states: int | None = None) -> None:
+                 max_states: int | None = None,
+                 max_stage3_cache_entries: int | None = None) -> None:
         if precision < 1:
             raise ValueError("precision must be positive")
         if max_states is not None and max_states < 1:
             raise ValueError("max_states must be positive or None")
+        if (max_stage3_cache_entries is not None and
+                (type(max_stage3_cache_entries) is not int or max_stage3_cache_entries < 0)):
+            raise ValueError("max_stage3_cache_entries must be a nonnegative integer or None")
         self.problem = problem
         self.precision = precision
         self.max_states = max_states
+        self.max_stage3_cache_entries = max_stage3_cache_entries
         self._values: dict[CacheKey, Decimal | None] = {}
         self._controls: dict[CacheKey, tuple[Control, ...]] = {}
+        self._stage3_lru: OrderedDict[CacheKey, None] | None = (
+            OrderedDict() if max_stage3_cache_entries is not None else None
+        )
         self._calls = 0
         self._cache_hits = 0
         self._computed_states = 0
         self._states_started = 0
         self._controls_examined = 0
         self._scenario_transitions = 0
+        self._final_stage_cache_hits = 0
+        self._final_stage_cache_misses = 0
+        self._final_stage_cache_evictions = 0
+        self._final_stage_value_computations = 0
+        self._final_stage_cache_size = 0
+        self._final_stage_cache_max_size = 0
         self._started_at: float | None = None
         self._current_stage: int | None = None
 
@@ -113,6 +135,11 @@ class DPSolver:
             elapsed_seconds=elapsed,
             current_stage=self._current_stage,
             states_by_stage=tuple(sorted(stage_counts.items())),
+            final_stage_cache_hits=self._final_stage_cache_hits,
+            final_stage_cache_misses=self._final_stage_cache_misses,
+            final_stage_cache_evictions=self._final_stage_cache_evictions,
+            final_stage_value_computations=self._final_stage_value_computations,
+            final_stage_cache_max_size=self._final_stage_cache_max_size,
         )
 
     def estimated_cache_bytes(self) -> int:
@@ -124,6 +151,8 @@ class DPSolver:
         `tracemalloc` and `sys.getsizeof` graph inspection for fuller estimates.
         """
         total = sys.getsizeof(self._values) + sys.getsizeof(self._controls)
+        if self._stage3_lru is not None:
+            total += sys.getsizeof(self._stage3_lru)
         for key, value in self._values.items():
             total += sys.getsizeof(key) + sys.getsizeof(value)
             total += self._cache_key_payload_size(key)
@@ -207,9 +236,16 @@ class DPSolver:
         self._calls += 1
         self._current_stage = stage
         key = self._cache_key(stage, state)
+        final_stage = len(self.problem.stages)
+        is_final_decision = stage == final_stage
         if key in self._values:
             self._cache_hits += 1
+            if is_final_decision:
+                self._final_stage_cache_hits += 1
+                self._touch_final_stage_cache_key(key)
             return self._values[key]
+        if is_final_decision:
+            self._final_stage_cache_misses += 1
 
         if self.max_states is not None and self._states_started >= self.max_states:
             raise ComputationLimitExceeded(
@@ -223,9 +259,10 @@ class DPSolver:
             self._computed_states += 1
             return result
 
-        if stage == len(self.problem.stages):
+        if is_final_decision:
+            self._final_stage_value_computations += 1
             result, _ = self._last_stage_value(state)
-            self._values[key] = result
+            self._store_final_stage_value(key, result)
             self._computed_states += 1
             return result
 
@@ -257,6 +294,29 @@ class DPSolver:
         self._controls[key] = tuple(best_controls)
         self._computed_states += 1
         return best_value
+
+    def _store_final_stage_value(self, key: CacheKey, value: Decimal | None) -> None:
+        """Store a final-decision value and evict the least-recently-used entry."""
+        limit = self.max_stage3_cache_entries
+        if limit == 0:
+            return
+        self._values[key] = value
+        self._final_stage_cache_size += 1
+        if self._stage3_lru is not None:
+            self._stage3_lru[key] = None
+            while len(self._stage3_lru) > limit:
+                evicted_key, _ = self._stage3_lru.popitem(last=False)
+                del self._values[evicted_key]
+                self._final_stage_cache_size -= 1
+                self._final_stage_cache_evictions += 1
+        self._final_stage_cache_max_size = max(
+            self._final_stage_cache_max_size, self._final_stage_cache_size,
+        )
+
+    def _touch_final_stage_cache_key(self, key: CacheKey) -> None:
+        """Refresh LRU recency when a cached final-stage value is inspected."""
+        if self._stage3_lru is not None and key in self._stage3_lru:
+            self._stage3_lru.move_to_end(key)
 
     def _last_stage_value(
         self, state: State, *, target_value: Decimal | None = None,
@@ -386,9 +446,21 @@ class DPSolver:
             return controls
         if stage != len(self.problem.stages):
             raise NoFeasiblePolicyError(f"no stored controls at stage {stage}, state {state}")
-        cached_value = self._values.get(key)
-        if cached_value is None:
-            raise NoFeasiblePolicyError(f"no feasible policy at stage {stage}, state {state}")
+        if key in self._values:
+            cached_value = self._values[key]
+            self._touch_final_stage_cache_key(key)
+            if cached_value is None:
+                raise NoFeasiblePolicyError(f"no feasible policy at stage {stage}, state {state}")
+        else:
+            # A bounded cache may have evicted this value (or have a zero limit).
+            # Recompute the final-stage maximum and its complete tie set directly.
+            with localcontext() as context:
+                context.prec = self.precision
+                self._final_stage_value_computations += 1
+                value, controls = self._last_stage_value(state, record_stats=False)
+            if value is None or not controls:
+                raise NoFeasiblePolicyError(f"no feasible policy at stage {stage}, state {state}")
+            return controls
         with localcontext() as context:
             context.prec = self.precision
             _, controls = self._last_stage_value(
@@ -404,8 +476,27 @@ class DPSolver:
                 "terminal_capital": str(terminal_value(state, precision=self.precision)),
             }
         key = self._cache_key(stage, state)
-        value = self._values.get(key)
-        controls = self._controls_for(stage, state) if value is not None else ()
+        recovered_controls: tuple[Control, ...] | None = None
+        if key in self._values:
+            value = self._values[key]
+            if stage == len(self.problem.stages):
+                self._touch_final_stage_cache_key(key)
+        elif stage == len(self.problem.stages):
+            # Recover value and the complete tie set together. Strategy
+            # inspection must remain possible after a diagnostic solve limit
+            # has been reached, and must use the solver's Decimal precision.
+            with localcontext() as context:
+                context.prec = self.precision
+                self._final_stage_value_computations += 1
+                value, recovered_controls = self._last_stage_value(
+                    state, record_stats=False,
+                )
+        else:
+            value = None
+        controls = (
+            recovered_controls if recovered_controls is not None else
+            self._controls_for(stage, state) if value is not None else ()
+        )
         if value is None or not controls:
             raise NoFeasiblePolicyError(f"no feasible policy at stage {stage}, state {state}")
 
