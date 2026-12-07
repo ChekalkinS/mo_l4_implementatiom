@@ -13,7 +13,11 @@ import ctypes
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
+import random
+import statistics
+import subprocess
 import sys
 import tracemalloc
 from time import perf_counter
@@ -212,6 +216,10 @@ def run_profile(
         "rss_bytes": rss["bytes"],
         "rss_status": rss["status"],
         "rss_method": rss.get("method"),
+        "peak_working_set_bytes": rss.get("peak_bytes"),
+        "peak_working_set_status": rss.get("peak_status", "unavailable"),
+        "peak_working_set_method": rss.get("peak_method"),
+        "peak_working_set_unavailable_reason": rss.get("peak_reason"),
         "elapsed_seconds": elapsed,
         "peak_bytes_per_values_entry": peak_bytes / len(solver._values),
         "cache_graph_bytes_per_values_entry": (
@@ -321,6 +329,320 @@ def run_stage3_cache_experiment(problem: Any, states: list[tuple]) -> dict[str, 
     }
 
 
+def _sha256_json(value: Any) -> str:
+    serialized = json.dumps(value, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(serialized.encode("ascii")).hexdigest()
+
+
+def run_isolated_cache_worker(
+    problem: Any,
+    states: list[tuple],
+    *,
+    cache_limit: int | None,
+    run_number: int,
+) -> dict[str, Any]:
+    """Run one cache-limit profile in a child process and return JSON-safe data."""
+    report, root_results = run_profile(
+        problem, states, 100, stage3_cache_limit=cache_limit,
+        include_cache_structure=False,
+    )
+    report.update({
+        "run_number": run_number,
+        "unique_final_stage_states": (
+            report["stats"]["states_by_stage"].get(3)
+            if cache_limit is None else None
+        ),
+        "root_states_sha256": _sha256_json([item["state"] for item in root_results]),
+        "variant_sha256": hashlib.sha256(
+            (ROOT / "data" / "variant.json").read_bytes()
+        ).hexdigest(),
+        "root_results": root_results,
+        "python_version": sys.version,
+        "platform": platform.platform(),
+        "decimal_precision": 50,
+    })
+    return report
+
+
+def write_profile_report_atomic(path: Path, report: dict[str, Any]) -> None:
+    """Atomically update an already reserved profile report."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_suffix(path.suffix + ".tmp")
+    temporary_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    temporary_path.replace(path)
+
+
+def _median(records: list[dict[str, Any]], field: str) -> float | int | None:
+    values = [record[field] for record in records if record.get(field) is not None]
+    return statistics.median(values) if values else None
+
+
+def aggregate_isolated_runs(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build per-limit medians and observed timing ranges from successful runs."""
+    aggregates = []
+    for limit in (None, 50_000, 100_000):
+        group = [
+            record for record in records
+            if record.get("cache_limit") == limit and record.get("process_status") == "ok"
+        ]
+        times = [record["elapsed_seconds"] for record in group]
+        aggregates.append({
+            "cache_limit": limit,
+            "successful_runs": len(group),
+            "median_elapsed_seconds": statistics.median(times) if times else None,
+            "min_elapsed_seconds": min(times) if times else None,
+            "max_elapsed_seconds": max(times) if times else None,
+            "median_tracemalloc_peak_bytes": _median(group, "tracemalloc_peak_bytes"),
+            "median_peak_working_set_bytes": _median(group, "peak_working_set_bytes"),
+            "peak_working_set_available_runs": sum(
+                record.get("peak_working_set_bytes") is not None for record in group
+            ),
+            "median_cache_hits": _median(group, "cache_hits"),
+            "median_cache_misses": _median(group, "cache_misses"),
+            "median_final_stage_value_computations": _median(
+                group, "final_stage_value_computations",
+            ),
+            "all_runs_correct": bool(group) and all(record.get("checks_passed") for record in group),
+        })
+    baseline = aggregates[0]
+    baseline_trace = baseline["median_tracemalloc_peak_bytes"]
+    baseline_peak_rss = baseline["median_peak_working_set_bytes"]
+    for aggregate in aggregates:
+        current_trace = aggregate["median_tracemalloc_peak_bytes"]
+        aggregate["tracemalloc_peak_savings_percent_vs_unlimited"] = (
+            100 * (baseline_trace - current_trace) / baseline_trace
+            if baseline_trace and current_trace is not None else None
+        )
+        current_peak_rss = aggregate["median_peak_working_set_bytes"]
+        aggregate["peak_working_set_savings_percent_vs_unlimited"] = (
+            100 * (baseline_peak_rss - current_peak_rss) / baseline_peak_rss
+            if baseline_peak_rss and current_peak_rss is not None else None
+        )
+    baseline_times = [record["elapsed_seconds"] for record in records
+                      if record.get("cache_limit") is None and record.get("process_status") == "ok"]
+    for aggregate in aggregates[1:]:
+        times = [record["elapsed_seconds"] for record in records
+                 if record.get("cache_limit") == aggregate["cache_limit"]
+                 and record.get("process_status") == "ok"]
+        overlap = bool(baseline_times and times and
+                       max(min(baseline_times), min(times)) <= min(max(baseline_times), max(times)))
+        aggregate["elapsed_ranges_overlap_unlimited"] = overlap if baseline_times and times else None
+        aggregate["observed_speedup_outside_unlimited_range"] = (
+            max(times) < min(baseline_times) if baseline_times and times else None
+        )
+    if aggregates:
+        aggregates[0]["elapsed_ranges_overlap_unlimited"] = True
+        aggregates[0]["observed_speedup_outside_unlimited_range"] = False
+    return aggregates
+
+
+def run_isolated_cache_experiment(output_path: Path) -> dict[str, Any]:
+    """Run 3 cache modes x 3 replicates, each in a fresh Python process."""
+    temporary_path = output_path.with_suffix(output_path.suffix + ".tmp")
+    if output_path.exists() or temporary_path.exists():
+        raise FileExistsError(f"refusing to overwrite existing profile: {output_path}")
+
+    problem = load_problem(ROOT / "data" / "variant.json")
+    states = stage_two_states(problem)
+    variant_hash = hashlib.sha256((ROOT / "data" / "variant.json").read_bytes()).hexdigest()
+    states_hash = _sha256_json([[str(value) for value in state] for state in states[:100]])
+    jobs = [(limit, run_number) for limit in (None, 50_000, 100_000)
+            for run_number in (1, 2, 3)]
+    random.Random(20260607).shuffle(jobs)
+    baseline_job = (None, 1)
+    jobs.remove(baseline_job)
+    jobs.insert(0, baseline_job)
+    report: dict[str, Any] = {
+        "mode": "isolated_stage3_cache_replicates",
+        "status": "running",
+        "output_file": str(output_path),
+        "sample_size": 100,
+        "root_order": "first 100 states from the exact lexicographically sorted stage-two list",
+        "root_states_sha256": states_hash,
+        "variant_sha256": variant_hash,
+        "python_version": sys.version,
+        "platform": platform.platform(),
+        "decimal_precision": 50,
+        "run_order_seed": 20260607,
+        "launch_order": [{"cache_limit": limit, "run_number": number} for limit, number in jobs],
+        "expected_scenario_transitions": 391_443,
+        "expected_unique_final_stage_states": 294_477,
+        "runs": [],
+        "aggregates": [],
+        "measurement_note": (
+            "Solver elapsed_seconds starts immediately before value(2, state) calls; "
+            "process_wall_seconds separately includes Python startup and child setup."
+        ),
+        "memory_measurement_note": (
+            "Windows current and peak RSS are WorkingSetSize and PeakWorkingSetSize "
+            "from GetProcessMemoryInfo; tracemalloc metrics are reported separately."
+        ),
+    }
+    write_profile_report_atomic(output_path, report)
+    baseline_results: list[dict[str, Any]] | None = None
+    baseline_digest: str | None = None
+    baseline_unique_states: int | None = None
+    baseline_rss_method: str | None = None
+    baseline_peak_rss_method: str | None = None
+
+    try:
+        for launch_index, (limit, run_number) in enumerate(jobs, start=1):
+            command = [
+                sys.executable, str(Path(__file__).resolve()), "--isolated-cache-worker",
+                "--worker-cache-limit", "none" if limit is None else str(limit),
+                "--worker-run-number", str(run_number),
+            ]
+            started = perf_counter()
+            try:
+                child = subprocess.run(
+                    command, cwd=ROOT, capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", check=False,
+                )
+            except OSError as exc:
+                process_wall_seconds = perf_counter() - started
+                record = {
+                    "cache_limit": limit,
+                    "run_number": run_number,
+                    "process_wall_seconds": process_wall_seconds,
+                    "process_return_code": None,
+                    "process_status": "error",
+                    "error": f"could not launch worker: {type(exc).__name__}: {exc}",
+                }
+                report["runs"].append(record)
+                report["aggregates"] = aggregate_isolated_runs(report["runs"])
+                if len(report["runs"]) == len(jobs):
+                    report["status"] = "completed_with_errors"
+                write_profile_report_atomic(output_path, report)
+                print(json.dumps({
+                    "launch": launch_index, "total": len(jobs),
+                    "cache_limit": limit, "run_number": run_number,
+                    "process_status": "error", "error": record["error"],
+                }, ensure_ascii=False), flush=True)
+                continue
+            process_wall_seconds = perf_counter() - started
+            record: dict[str, Any] = {
+                "cache_limit": limit,
+                "run_number": run_number,
+                "process_wall_seconds": process_wall_seconds,
+                "process_return_code": child.returncode,
+                "process_status": "error",
+            }
+            if child.returncode == 0:
+                try:
+                    worker_report = json.loads(child.stdout)
+                    record.update(worker_report)
+                    record["cache_limit"] = limit
+                    record["run_number"] = run_number
+                    record["process_wall_seconds"] = process_wall_seconds
+                    record["process_return_code"] = child.returncode
+                    record["process_status"] = "ok"
+                    checks: dict[str, bool] = {
+                        "processed_100_roots": worker_report.get("processed_root_states") == 100,
+                        "transition_count_matches": worker_report.get("stats", {}).get(
+                            "scenario_transitions"
+                        ) == report["expected_scenario_transitions"],
+                        "variant_matches": worker_report.get("variant_sha256") == variant_hash,
+                        "root_states_match": worker_report.get("root_states_sha256") == states_hash,
+                        "python_matches": worker_report.get("python_version") == sys.version,
+                        "platform_matches": worker_report.get("platform") == platform.platform(),
+                        "precision_matches": worker_report.get("decimal_precision") == 50,
+                        "cache_limit_respected": (
+                            limit is None or worker_report.get("stats", {}).get(
+                                "final_stage_cache_max_size", limit + 1
+                            ) <= limit
+                        ),
+                    }
+                    root_results = worker_report.get("root_results", [])
+                    checks["root_result_count_matches"] = len(root_results) == 100
+                    checks["result_signature_matches"] = (
+                        worker_report.get("root_results_sha256") == _sha256_json(root_results)
+                    )
+                    if baseline_results is None:
+                        if limit is None and worker_report.get("unique_final_stage_states") is not None:
+                            baseline_results = root_results
+                            baseline_digest = worker_report.get("root_results_sha256")
+                            baseline_unique_states = worker_report["unique_final_stage_states"]
+                            baseline_rss_method = worker_report.get("rss_method")
+                            baseline_peak_rss_method = worker_report.get("peak_working_set_method")
+                        checks["matches_unlimited_values_and_controls"] = (
+                            limit is None and baseline_results is not None
+                        )
+                    else:
+                        mismatches = [
+                            index for index, (expected, actual)
+                            in enumerate(zip(baseline_results, root_results), start=1)
+                            if expected != actual
+                        ]
+                        checks["matches_unlimited_values_and_controls"] = (
+                            not mismatches and len(baseline_results) == len(root_results)
+                        )
+                        record["mismatch_root_indices"] = mismatches[:20]
+                    if baseline_digest is not None:
+                        checks["sha256_matches_unlimited"] = (
+                            worker_report.get("root_results_sha256") == baseline_digest
+                        )
+                    record["unique_final_stage_states"] = baseline_unique_states
+                    checks["unique_state_count_matches"] = (
+                        baseline_unique_states == report["expected_unique_final_stage_states"]
+                    )
+                    if baseline_rss_method is not None:
+                        checks["rss_method_matches_baseline"] = (
+                            worker_report.get("rss_method") == baseline_rss_method
+                        )
+                    if baseline_peak_rss_method is not None:
+                        checks["peak_rss_method_matches_baseline"] = (
+                            worker_report.get("peak_working_set_method") == baseline_peak_rss_method
+                        )
+                    record["checks"] = checks
+                    record["checks_passed"] = all(checks.values())
+                    record["cache_hits"] = worker_report.get("stats", {}).get(
+                        "final_stage_cache_hits"
+                    )
+                    record["cache_misses"] = worker_report.get("stats", {}).get(
+                        "final_stage_cache_misses"
+                    )
+                    record["evictions"] = worker_report.get("stats", {}).get(
+                        "final_stage_cache_evictions"
+                    )
+                    record["max_cache_size"] = worker_report.get("stats", {}).get(
+                        "final_stage_cache_max_size"
+                    )
+                    record["final_stage_value_computations"] = worker_report.get(
+                        "stats", {}
+                    ).get("final_stage_value_computations")
+                except Exception as exc:
+                    record["process_status"] = "error"
+                    record["error"] = f"invalid worker JSON/result: {type(exc).__name__}: {exc}"
+            if child.returncode != 0:
+                record["error"] = child.stderr[-8000:] or child.stdout[-8000:] or "worker failed without output"
+            record["worker_stderr"] = child.stderr[-4000:] if child.stderr else None
+            report["runs"].append(record)
+            report["aggregates"] = aggregate_isolated_runs(report["runs"])
+            if len(report["runs"]) == len(jobs):
+                report["status"] = (
+                    "complete" if all(r.get("process_status") == "ok" and r.get("checks_passed")
+                                      for r in report["runs"])
+                    else "completed_with_errors"
+                )
+            write_profile_report_atomic(output_path, report)
+            print(json.dumps({
+                "launch": launch_index,
+                "total": len(jobs),
+                "cache_limit": limit,
+                "run_number": run_number,
+                "process_status": record["process_status"],
+                "process_wall_seconds": process_wall_seconds,
+                "solver_elapsed_seconds": record.get("elapsed_seconds"),
+                "tracemalloc_peak_bytes": record.get("tracemalloc_peak_bytes"),
+                "peak_working_set_bytes": record.get("peak_working_set_bytes"),
+                "checks_passed": record.get("checks_passed"),
+            }, ensure_ascii=False), flush=True)
+    except KeyboardInterrupt:
+        report["status"] = "interrupted"
+        write_profile_report_atomic(output_path, report)
+    return report
+
+
 def write_incremental_report(path: Path, report: dict[str, Any]) -> None:
     """Atomically persist all checkpoints collected so far."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -330,20 +652,7 @@ def write_incremental_report(path: Path, report: dict[str, Any]) -> None:
 
 
 def process_rss() -> dict[str, Any]:
-    """Return current resident set size, or an explicit unavailable status."""
-    try:
-        import psutil  # type: ignore[import-not-found]
-    except ImportError:
-        psutil = None
-    if psutil is not None:
-        try:
-            return {"bytes": int(psutil.Process(os.getpid()).memory_info().rss),
-                    "status": "available", "method": "psutil"}
-        except Exception as exc:
-            psutil_error = f"psutil: {type(exc).__name__}: {exc}"
-    else:
-        psutil_error = "psutil is not installed"
-
+    """Return current RSS and peak RSS where the platform exposes both."""
     if sys.platform == "win32":
         class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
             _fields_ = [
@@ -363,23 +672,80 @@ def process_rss() -> dict[str, Any]:
             get_info.restype = ctypes.c_int
             handle = ctypes.windll.kernel32.GetCurrentProcess()
             if get_info(handle, ctypes.byref(counters), counters.cb):
-                return {"bytes": int(counters.WorkingSetSize), "status": "available",
-                        "method": "Windows GetProcessMemoryInfo (WorkingSetSize)"}
+                return {
+                    "bytes": int(counters.WorkingSetSize),
+                    "status": "available",
+                    "method": "Windows GetProcessMemoryInfo (WorkingSetSize)",
+                    "peak_bytes": int(counters.PeakWorkingSetSize),
+                    "peak_status": "available",
+                    "peak_method": "Windows GetProcessMemoryInfo (PeakWorkingSetSize)",
+                }
             win_error = ctypes.get_last_error()
             raise OSError(win_error, ctypes.FormatError(win_error))
         except Exception as exc:
-            return {"bytes": None, "status": "unavailable",
-                    "method": "Windows GetProcessMemoryInfo",
-                    "reason": f"{psutil_error}; {type(exc).__name__}: {exc}"}
+            reason = f"{type(exc).__name__}: {exc}"
+            return {
+                "bytes": None, "status": "unavailable",
+                "method": "Windows GetProcessMemoryInfo", "reason": reason,
+                "peak_bytes": None, "peak_status": "unavailable",
+                "peak_method": "Windows GetProcessMemoryInfo",
+                "peak_reason": reason,
+            }
 
-    # Linux exposes current RSS in resident pages in /proc/self/statm.
+    try:
+        import psutil  # type: ignore[import-not-found]
+    except ImportError:
+        psutil = None
+    if psutil is not None:
+        try:
+            memory_info = psutil.Process(os.getpid()).memory_info()
+            current = int(memory_info.rss)
+            peak = getattr(memory_info, "peak_wset", None)
+            peak_method = "psutil peak_wset" if peak is not None else None
+            peak_reason = None
+            if peak is None:
+                try:
+                    import resource
+                    peak_raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+                    peak = int(peak_raw if sys.platform == "darwin" else peak_raw * 1024)
+                    peak_method = "resource.getrusage(RUSAGE_SELF).ru_maxrss"
+                except Exception as exc:
+                    peak_reason = f"psutil has no peak value; {type(exc).__name__}: {exc}"
+            return {
+                "bytes": current, "status": "available", "method": "psutil",
+                "peak_bytes": int(peak) if peak is not None else None,
+                "peak_status": "available" if peak is not None else "unavailable",
+                "peak_method": peak_method,
+                "peak_reason": peak_reason,
+            }
+        except Exception as exc:
+            psutil_error = f"psutil: {type(exc).__name__}: {exc}"
+    else:
+        psutil_error = "psutil is not installed"
+
+    # Linux exposes current RSS in resident pages in /proc/self/statm;
+    # getrusage provides peak RSS (KiB on Linux, bytes on macOS).
     try:
         resident_pages = int(Path("/proc/self/statm").read_text().split()[1])
-        return {"bytes": resident_pages * os.sysconf("SC_PAGE_SIZE"),
-                "status": "available", "method": "/proc/self/statm"}
+        current = resident_pages * os.sysconf("SC_PAGE_SIZE")
     except Exception as exc:
-        return {"bytes": None, "status": "unavailable", "method": None,
-                "reason": f"{psutil_error}; {type(exc).__name__}: {exc}"}
+        current = None
+        current_reason = f"{psutil_error}; {type(exc).__name__}: {exc}"
+    try:
+        import resource
+        peak_raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        peak_bytes = int(peak_raw if sys.platform == "darwin" else peak_raw * 1024)
+        peak = {"peak_bytes": peak_bytes, "peak_status": "available",
+                "peak_method": "resource.getrusage(RUSAGE_SELF).ru_maxrss"}
+    except Exception as exc:
+        peak = {"peak_bytes": None, "peak_status": "unavailable", "peak_method": None,
+                "peak_reason": f"{type(exc).__name__}: {exc}"}
+    return {
+        "bytes": current, "status": "available" if current is not None else "unavailable",
+        "method": "/proc/self/statm" if current is not None else None,
+        "reason": None if current is not None else current_reason,
+        **peak,
+    }
 
 
 def incremental_profile(
@@ -520,6 +886,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--incremental", action="store_true", help="use one shared solver and checkpoint every 10 roots")
     parser.add_argument(
+        "--compare-stage3-cache-isolated", action="store_true",
+        help="run three cache limits x three repeats in separate Python processes",
+    )
+    parser.add_argument(
+        "--isolated-output", type=Path,
+        default=ROOT / "results" / "profile_dp_cache_isolated_100.json",
+        help="new JSON report path for isolated cache comparison; existing files are not overwritten",
+    )
+    parser.add_argument("--isolated-cache-worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--worker-cache-limit", help=argparse.SUPPRESS)
+    parser.add_argument("--worker-run-number", type=int, help=argparse.SUPPRESS)
+    parser.add_argument(
         "--compare-stage3-cache", action="store_true",
         help="profile independent solvers on the first 100 roots with limits None, 10000, 50000, 100000, 250000",
     )
@@ -543,6 +921,47 @@ def main() -> None:
         help="run only one sample size, using the same deterministic state list",
     )
     args = parser.parse_args()
+
+    if args.isolated_cache_worker:
+        if args.worker_cache_limit not in ("none", "50000", "100000"):
+            parser.error("isolated worker requires cache limit none, 50000, or 100000")
+        if args.worker_run_number not in (1, 2, 3):
+            parser.error("isolated worker requires run number 1, 2, or 3")
+        cache_limit = None if args.worker_cache_limit == "none" else int(args.worker_cache_limit)
+        problem = load_problem(ROOT / "data" / "variant.json")
+        states = stage_two_states(problem)
+        worker_report = run_isolated_cache_worker(
+            problem, states, cache_limit=cache_limit,
+            run_number=args.worker_run_number,
+        )
+        print(json.dumps(worker_report, ensure_ascii=False), flush=True)
+        return
+
+    if args.worker_cache_limit is not None or args.worker_run_number is not None:
+        parser.error("worker arguments are only valid with --isolated-cache-worker")
+
+    if args.compare_stage3_cache_isolated:
+        if (args.incremental or args.compare_stage3_cache or
+                args.stage3_cache_limit is not None or args.only is not None or
+                args.up_to != 100 or args.max_roots != 500 or
+                args.time_limit_seconds is not None or
+                args.output != ROOT / "results" / "profile_dp_incremental.json"):
+            parser.error("isolated comparison uses fixed 100-root runs; incompatible profile options supplied")
+        report = run_isolated_cache_experiment(args.isolated_output)
+        print(json.dumps({
+            "status": report["status"],
+            "completed_runs": len(report["runs"]),
+            "successful_runs": sum(run.get("process_status") == "ok" for run in report["runs"]),
+            "checks_passed": bool(report["runs"]) and all(
+                run.get("checks_passed") for run in report["runs"]
+            ),
+            "output_file": str(args.isolated_output),
+            "aggregates": report["aggregates"],
+        }, ensure_ascii=False, indent=2), flush=True)
+        return
+
+    if args.isolated_output != ROOT / "results" / "profile_dp_cache_isolated_100.json":
+        parser.error("--isolated-output requires --compare-stage3-cache-isolated")
     problem = load_problem(ROOT / "data" / "variant.json")
     states = stage_two_states(problem)
     if args.incremental:
