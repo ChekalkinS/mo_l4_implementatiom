@@ -1,0 +1,83 @@
+{
+  "status": "completed_and_validated",
+  "started_utc": "2026-12-07T19:25:54.096280+00:00",
+  "finished_utc": "2026-12-07T19:48:16.584609+00:00",
+  "python_version": "3.13.1 (tags/v3.13.1:0671451, Dec  3 2024, 19:06:28) [MSC v.1942 64 bit (AMD64)]",
+  "platform": "Windows-11-10.0.26300-SP0",
+  "data_file": "data\\variant.json",
+  "precision": 50,
+  "max_stage3_cache_entries": 0,
+  "expected_terminal_capital": "2033.988883800000",
+  "expected_income": "133.988883800000",
+  "initial_controls": [
+    [
+      23,
+      0,
+      0
+    ]
+  ],
+  "solve_seconds": 1342.4921568999998,
+  "solve_and_strategy_seconds": 1342.4944309999992,
+  "decision_nodes": 13,
+  "terminal_paths": 27,
+  "terminal_path_probability_sum": "1.000000",
+  "tree_expected_terminal_capital": "2033.988883800000",
+  "strategy_file": "results\\full_solution_strategy.json",
+  "strategy_bytes": 38217,
+  "working_set_bytes": 22712320,
+  "peak_working_set_bytes": 22712320,
+  "solver_stats_at_end_of_solve": {
+    "computed_states": 18985906,
+    "states_started": 18985906,
+    "cache_entries": 4507,
+    "calls": 18985907,
+    "cache_hits": 1,
+    "controls_examined": 28026498,
+    "scenario_transitions": 18985905,
+    "elapsed_seconds": 1342.4909026999994,
+    "current_stage": 1,
+    "states_by_stage": [
+      [
+        1,
+        1
+      ],
+      [
+        2,
+        4506
+      ]
+    ],
+    "final_stage_cache_hits": 0,
+    "final_stage_cache_misses": 18981399,
+    "final_stage_cache_evictions": 0,
+    "final_stage_value_computations": 18981399,
+    "final_stage_cache_max_size": 0
+  },
+  "solver_stats_after_strategy_validation": {
+    "computed_states": 18985915,
+    "states_started": 18985915,
+    "cache_entries": 4507,
+    "calls": 18985921,
+    "cache_hits": 6,
+    "controls_examined": 28026507,
+    "scenario_transitions": 18985905,
+    "elapsed_seconds": 1342.7637576000016,
+    "current_stage": 3,
+    "states_by_stage": [
+      [
+        1,
+        1
+      ],
+      [
+        2,
+        4506
+      ]
+    ],
+    "final_stage_cache_hits": 0,
+    "final_stage_cache_misses": 18981408,
+    "final_stage_cache_evictions": 0,
+    "final_stage_value_computations": 18981426,
+    "final_stage_cache_max_size": 0
+  },
+  "strategy_sha256": "8f2279d89906424f35af647554bf0c8149edd1ac663794725c70e2e6c275c470",
+  "run_log": "results/full_solution_run.log"
+}

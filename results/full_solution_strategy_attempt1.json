@@ -1,0 +1,1024 @@
+{
+  "stage": 1,
+  "state": [
+    "100",
+    "800",
+    "400",
+    "600"
+  ],
+  "bellman_value": "2033.988883800000",
+  "optimal_controls": [
+    [
+      23,
+      0,
+      0
+    ]
+  ],
+  "choices": [
+    {
+      "control": [
+        23,
+        0,
+        0
+      ],
+      "branches": [
+        {
+          "scenario": "favorable",
+          "probability": "0.60",
+          "next_state": [
+            "810.00",
+            "880.00",
+            "428.00",
+            "2"
+          ],
+          "continuation": {
+            "stage": 2,
+            "state": [
+              "810.00",
+              "880.00",
+              "428.00",
+              "2"
+            ],
+            "bellman_value": "2129.1618160000",
+            "optimal_controls": [
+              [
+                -31,
+                0,
+                0
+              ]
+            ],
+            "choices": [
+              {
+                "control": [
+                  -31,
+                  0,
+                  0
+                ],
+                "branches": [
+                  {
+                    "scenario": "favorable",
+                    "probability": "0.30",
+                    "next_state": [
+                      "49.0000",
+                      "1012.0000",
+                      "432.2800",
+                      "746"
+                    ],
+                    "continuation": {
+                      "stage": 3,
+                      "state": [
+                        "49.0000",
+                        "1012.0000",
+                        "432.2800",
+                        "746"
+                      ],
+                      "bellman_value": "2291.11472000",
+                      "optimal_controls": [
+                        [
+                          0,
+                          0,
+                          0
+                        ]
+                      ],
+                      "choices": [
+                        {
+                          "control": [
+                            0,
+                            0,
+                            0
+                          ],
+                          "branches": [
+                            {
+                              "scenario": "favorable",
+                              "probability": "0.40",
+                              "next_state": [
+                                "56.350000",
+                                "1133.440000",
+                                "453.894000",
+                                "746"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "56.350000",
+                                  "1133.440000",
+                                  "453.894000",
+                                  "746"
+                                ],
+                                "terminal_capital": "2389.684000"
+                              }
+                            },
+                            {
+                              "scenario": "neutral",
+                              "probability": "0.40",
+                              "next_state": [
+                                "51.450000",
+                                "1022.120000",
+                                "436.602800",
+                                "746"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "51.450000",
+                                  "1022.120000",
+                                  "436.602800",
+                                  "746"
+                                ],
+                                "terminal_capital": "2256.172800"
+                              }
+                            },
+                            {
+                              "scenario": "negative",
+                              "probability": "0.20",
+                              "next_state": [
+                                "34.300000",
+                                "951.280000",
+                                "432.280000",
+                                "746"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "34.300000",
+                                  "951.280000",
+                                  "432.280000",
+                                  "746"
+                                ],
+                                "terminal_capital": "2163.860000"
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "scenario": "neutral",
+                    "probability": "0.20",
+                    "next_state": [
+                      "36.7500",
+                      "880.0000",
+                      "428.0000",
+                      "746"
+                    ],
+                    "continuation": {
+                      "stage": 3,
+                      "state": [
+                        "36.7500",
+                        "880.0000",
+                        "428.0000",
+                        "746"
+                      ],
+                      "bellman_value": "2136.95700000",
+                      "optimal_controls": [
+                        [
+                          0,
+                          0,
+                          0
+                        ]
+                      ],
+                      "choices": [
+                        {
+                          "control": [
+                            0,
+                            0,
+                            0
+                          ],
+                          "branches": [
+                            {
+                              "scenario": "favorable",
+                              "probability": "0.40",
+                              "next_state": [
+                                "42.262500",
+                                "985.600000",
+                                "449.400000",
+                                "746"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "42.262500",
+                                  "985.600000",
+                                  "449.400000",
+                                  "746"
+                                ],
+                                "terminal_capital": "2223.262500"
+                              }
+                            },
+                            {
+                              "scenario": "neutral",
+                              "probability": "0.40",
+                              "next_state": [
+                                "38.587500",
+                                "888.800000",
+                                "432.280000",
+                                "746"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "38.587500",
+                                  "888.800000",
+                                  "432.280000",
+                                  "746"
+                                ],
+                                "terminal_capital": "2105.667500"
+                              }
+                            },
+                            {
+                              "scenario": "negative",
+                              "probability": "0.20",
+                              "next_state": [
+                                "25.725000",
+                                "827.200000",
+                                "428.000000",
+                                "746"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "25.725000",
+                                  "827.200000",
+                                  "428.000000",
+                                  "746"
+                                ],
+                                "terminal_capital": "2026.925000"
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "scenario": "negative",
+                    "probability": "0.50",
+                    "next_state": [
+                      "21.0000",
+                      "792.0000",
+                      "428.0000",
+                      "746"
+                    ],
+                    "continuation": {
+                      "stage": 3,
+                      "state": [
+                        "21.0000",
+                        "792.0000",
+                        "428.0000",
+                        "746"
+                      ],
+                      "bellman_value": "2028.87200000",
+                      "optimal_controls": [
+                        [
+                          1,
+                          0,
+                          0
+                        ]
+                      ],
+                      "choices": [
+                        {
+                          "control": [
+                            1,
+                            0,
+                            0
+                          ],
+                          "branches": [
+                            {
+                              "scenario": "favorable",
+                              "probability": "0.40",
+                              "next_state": [
+                                "52.900000",
+                                "887.040000",
+                                "449.400000",
+                                "720"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "52.900000",
+                                  "887.040000",
+                                  "449.400000",
+                                  "720"
+                                ],
+                                "terminal_capital": "2109.340000"
+                              }
+                            },
+                            {
+                              "scenario": "neutral",
+                              "probability": "0.40",
+                              "next_state": [
+                                "48.300000",
+                                "799.920000",
+                                "432.280000",
+                                "720"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "48.300000",
+                                  "799.920000",
+                                  "432.280000",
+                                  "720"
+                                ],
+                                "terminal_capital": "2000.500000"
+                              }
+                            },
+                            {
+                              "scenario": "negative",
+                              "probability": "0.20",
+                              "next_state": [
+                                "32.200000",
+                                "744.480000",
+                                "428.000000",
+                                "720"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "32.200000",
+                                  "744.480000",
+                                  "428.000000",
+                                  "720"
+                                ],
+                                "terminal_capital": "1924.680000"
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "scenario": "neutral",
+          "probability": "0.30",
+          "next_state": [
+            "708.75",
+            "816.00",
+            "412.00",
+            "2"
+          ],
+          "continuation": {
+            "stage": 2,
+            "state": [
+              "708.75",
+              "816.00",
+              "412.00",
+              "2"
+            ],
+            "bellman_value": "1949.3157140000",
+            "optimal_controls": [
+              [
+                -27,
+                0,
+                0
+              ]
+            ],
+            "choices": [
+              {
+                "control": [
+                  -27,
+                  0,
+                  0
+                ],
+                "branches": [
+                  {
+                    "scenario": "favorable",
+                    "probability": "0.30",
+                    "next_state": [
+                      "47.2500",
+                      "938.4000",
+                      "416.1200",
+                      "650"
+                    ],
+                    "continuation": {
+                      "stage": 3,
+                      "state": [
+                        "47.2500",
+                        "938.4000",
+                        "416.1200",
+                        "650"
+                      ],
+                      "bellman_value": "2100.23788000",
+                      "optimal_controls": [
+                        [
+                          0,
+                          0,
+                          0
+                        ]
+                      ],
+                      "choices": [
+                        {
+                          "control": [
+                            0,
+                            0,
+                            0
+                          ],
+                          "branches": [
+                            {
+                              "scenario": "favorable",
+                              "probability": "0.40",
+                              "next_state": [
+                                "54.337500",
+                                "1051.008000",
+                                "436.926000",
+                                "650"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "54.337500",
+                                  "1051.008000",
+                                  "436.926000",
+                                  "650"
+                                ],
+                                "terminal_capital": "2192.271500"
+                              }
+                            },
+                            {
+                              "scenario": "neutral",
+                              "probability": "0.40",
+                              "next_state": [
+                                "49.612500",
+                                "947.784000",
+                                "420.281200",
+                                "650"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "49.612500",
+                                  "947.784000",
+                                  "420.281200",
+                                  "650"
+                                ],
+                                "terminal_capital": "2067.677700"
+                              }
+                            },
+                            {
+                              "scenario": "negative",
+                              "probability": "0.20",
+                              "next_state": [
+                                "33.075000",
+                                "882.096000",
+                                "416.120000",
+                                "650"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "33.075000",
+                                  "882.096000",
+                                  "416.120000",
+                                  "650"
+                                ],
+                                "terminal_capital": "1981.291000"
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "scenario": "neutral",
+                    "probability": "0.20",
+                    "next_state": [
+                      "35.4375",
+                      "816.0000",
+                      "412.0000",
+                      "650"
+                    ],
+                    "continuation": {
+                      "stage": 3,
+                      "state": [
+                        "35.4375",
+                        "816.0000",
+                        "412.0000",
+                        "650"
+                      ],
+                      "bellman_value": "1956.67425000",
+                      "optimal_controls": [
+                        [
+                          0,
+                          0,
+                          0
+                        ]
+                      ],
+                      "choices": [
+                        {
+                          "control": [
+                            0,
+                            0,
+                            0
+                          ],
+                          "branches": [
+                            {
+                              "scenario": "favorable",
+                              "probability": "0.40",
+                              "next_state": [
+                                "40.753125",
+                                "913.920000",
+                                "432.600000",
+                                "650"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "40.753125",
+                                  "913.920000",
+                                  "432.600000",
+                                  "650"
+                                ],
+                                "terminal_capital": "2037.273125"
+                              }
+                            },
+                            {
+                              "scenario": "neutral",
+                              "probability": "0.40",
+                              "next_state": [
+                                "37.209375",
+                                "824.160000",
+                                "416.120000",
+                                "650"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "37.209375",
+                                  "824.160000",
+                                  "416.120000",
+                                  "650"
+                                ],
+                                "terminal_capital": "1927.489375"
+                              }
+                            },
+                            {
+                              "scenario": "negative",
+                              "probability": "0.20",
+                              "next_state": [
+                                "24.806250",
+                                "767.040000",
+                                "412.000000",
+                                "650"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "24.806250",
+                                  "767.040000",
+                                  "412.000000",
+                                  "650"
+                                ],
+                                "terminal_capital": "1853.846250"
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "scenario": "negative",
+                    "probability": "0.50",
+                    "next_state": [
+                      "20.2500",
+                      "734.4000",
+                      "412.0000",
+                      "650"
+                    ],
+                    "continuation": {
+                      "stage": 3,
+                      "state": [
+                        "20.2500",
+                        "734.4000",
+                        "412.0000",
+                        "650"
+                      ],
+                      "bellman_value": "1855.81900000",
+                      "optimal_controls": [
+                        [
+                          1,
+                          0,
+                          0
+                        ]
+                      ],
+                      "choices": [
+                        {
+                          "control": [
+                            1,
+                            0,
+                            0
+                          ],
+                          "branches": [
+                            {
+                              "scenario": "favorable",
+                              "probability": "0.40",
+                              "next_state": [
+                                "52.037500",
+                                "822.528000",
+                                "432.600000",
+                                "624"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "52.037500",
+                                  "822.528000",
+                                  "432.600000",
+                                  "624"
+                                ],
+                                "terminal_capital": "1931.165500"
+                              }
+                            },
+                            {
+                              "scenario": "neutral",
+                              "probability": "0.40",
+                              "next_state": [
+                                "47.512500",
+                                "741.744000",
+                                "416.120000",
+                                "624"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "47.512500",
+                                  "741.744000",
+                                  "416.120000",
+                                  "624"
+                                ],
+                                "terminal_capital": "1829.376500"
+                              }
+                            },
+                            {
+                              "scenario": "negative",
+                              "probability": "0.20",
+                              "next_state": [
+                                "31.675000",
+                                "690.336000",
+                                "412.000000",
+                                "624"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "31.675000",
+                                  "690.336000",
+                                  "412.000000",
+                                  "624"
+                                ],
+                                "terminal_capital": "1758.011000"
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "scenario": "negative",
+          "probability": "0.10",
+          "next_state": [
+            "540.00",
+            "760.00",
+            "400.00",
+            "2"
+          ],
+          "continuation": {
+            "stage": 2,
+            "state": [
+              "540.00",
+              "760.00",
+              "400.00",
+              "2"
+            ],
+            "bellman_value": "1716.9708000000",
+            "optimal_controls": [
+              [
+                -20,
+                0,
+                0
+              ]
+            ],
+            "choices": [
+              {
+                "control": [
+                  -20,
+                  0,
+                  0
+                ],
+                "branches": [
+                  {
+                    "scenario": "favorable",
+                    "probability": "0.30",
+                    "next_state": [
+                      "56.0000",
+                      "874.0000",
+                      "404.0000",
+                      "482"
+                    ],
+                    "continuation": {
+                      "stage": 3,
+                      "state": [
+                        "56.0000",
+                        "874.0000",
+                        "404.0000",
+                        "482"
+                      ],
+                      "bellman_value": "1861.77600000",
+                      "optimal_controls": [
+                        [
+                          0,
+                          0,
+                          0
+                        ]
+                      ],
+                      "choices": [
+                        {
+                          "control": [
+                            0,
+                            0,
+                            0
+                          ],
+                          "branches": [
+                            {
+                              "scenario": "favorable",
+                              "probability": "0.40",
+                              "next_state": [
+                                "64.400000",
+                                "978.880000",
+                                "424.200000",
+                                "482"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "64.400000",
+                                  "978.880000",
+                                  "424.200000",
+                                  "482"
+                                ],
+                                "terminal_capital": "1949.480000"
+                              }
+                            },
+                            {
+                              "scenario": "neutral",
+                              "probability": "0.40",
+                              "next_state": [
+                                "58.800000",
+                                "882.740000",
+                                "408.040000",
+                                "482"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "58.800000",
+                                  "882.740000",
+                                  "408.040000",
+                                  "482"
+                                ],
+                                "terminal_capital": "1831.580000"
+                              }
+                            },
+                            {
+                              "scenario": "negative",
+                              "probability": "0.20",
+                              "next_state": [
+                                "39.200000",
+                                "821.560000",
+                                "404.000000",
+                                "482"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "39.200000",
+                                  "821.560000",
+                                  "404.000000",
+                                  "482"
+                                ],
+                                "terminal_capital": "1746.760000"
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "scenario": "neutral",
+                    "probability": "0.20",
+                    "next_state": [
+                      "42.0000",
+                      "760.0000",
+                      "400.0000",
+                      "482"
+                    ],
+                    "continuation": {
+                      "stage": 3,
+                      "state": [
+                        "42.0000",
+                        "760.0000",
+                        "400.0000",
+                        "482"
+                      ],
+                      "bellman_value": "1724.84000000",
+                      "optimal_controls": [
+                        [
+                          0,
+                          0,
+                          0
+                        ]
+                      ],
+                      "choices": [
+                        {
+                          "control": [
+                            0,
+                            0,
+                            0
+                          ],
+                          "branches": [
+                            {
+                              "scenario": "favorable",
+                              "probability": "0.40",
+                              "next_state": [
+                                "48.300000",
+                                "851.200000",
+                                "420.000000",
+                                "482"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "48.300000",
+                                  "851.200000",
+                                  "420.000000",
+                                  "482"
+                                ],
+                                "terminal_capital": "1801.500000"
+                              }
+                            },
+                            {
+                              "scenario": "neutral",
+                              "probability": "0.40",
+                              "next_state": [
+                                "44.100000",
+                                "767.600000",
+                                "404.000000",
+                                "482"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "44.100000",
+                                  "767.600000",
+                                  "404.000000",
+                                  "482"
+                                ],
+                                "terminal_capital": "1697.700000"
+                              }
+                            },
+                            {
+                              "scenario": "negative",
+                              "probability": "0.20",
+                              "next_state": [
+                                "29.400000",
+                                "714.400000",
+                                "400.000000",
+                                "482"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "29.400000",
+                                  "714.400000",
+                                  "400.000000",
+                                  "482"
+                                ],
+                                "terminal_capital": "1625.800000"
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "scenario": "negative",
+                    "probability": "0.50",
+                    "next_state": [
+                      "24.0000",
+                      "684.0000",
+                      "400.0000",
+                      "482"
+                    ],
+                    "continuation": {
+                      "stage": 3,
+                      "state": [
+                        "24.0000",
+                        "684.0000",
+                        "400.0000",
+                        "482"
+                      ],
+                      "bellman_value": "1626.94000000",
+                      "optimal_controls": [
+                        [
+                          1,
+                          0,
+                          0
+                        ]
+                      ],
+                      "choices": [
+                        {
+                          "control": [
+                            1,
+                            0,
+                            0
+                          ],
+                          "branches": [
+                            {
+                              "scenario": "favorable",
+                              "probability": "0.40",
+                              "next_state": [
+                                "56.350000",
+                                "766.080000",
+                                "420.000000",
+                                "456"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "56.350000",
+                                  "766.080000",
+                                  "420.000000",
+                                  "456"
+                                ],
+                                "terminal_capital": "1698.430000"
+                              }
+                            },
+                            {
+                              "scenario": "neutral",
+                              "probability": "0.40",
+                              "next_state": [
+                                "51.450000",
+                                "690.840000",
+                                "404.000000",
+                                "456"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "51.450000",
+                                  "690.840000",
+                                  "404.000000",
+                                  "456"
+                                ],
+                                "terminal_capital": "1602.290000"
+                              }
+                            },
+                            {
+                              "scenario": "negative",
+                              "probability": "0.20",
+                              "next_state": [
+                                "34.300000",
+                                "642.960000",
+                                "400.000000",
+                                "456"
+                              ],
+                              "continuation": {
+                                "stage": 4,
+                                "state": [
+                                  "34.300000",
+                                  "642.960000",
+                                  "400.000000",
+                                  "456"
+                                ],
+                                "terminal_capital": "1533.260000"
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
